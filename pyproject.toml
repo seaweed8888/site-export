@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "site-export"
+version = "0.3.0"
+description = "Archive a tutorial site for offline replay and agent reference"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx[socks]>=0.27,<1",
+    "lxml>=5,<7",
+    "playwright>=1.48,<2",
+    "pypdf>=5,<7",
+]
+
+[project.scripts]
+site-export = "site_export.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["site_export*"]
