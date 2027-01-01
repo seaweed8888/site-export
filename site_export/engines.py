@@ -1,8 +1,10 @@
 """Discover documents and resources with a browser or a static HTML reader."""
 
+import json
+import os
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -30,6 +32,79 @@ BROWSER_NETWORK_ARGS = [
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
     "--disable-quic",
 ]
+# page.content() misses live state: typed values, canvases, shadow roots, and CSS-in-JS rules.
+PAGE_HTML = r"""() => {
+  const copyState = (live, copy) => {
+    const twins = copy.querySelectorAll('*');
+    const changes = [];
+    live.querySelectorAll('*').forEach((element, index) => {
+      const twin = twins[index];
+      const name = element.localName;
+      if (name === 'input' && /^(checkbox|radio)$/.test(element.type)) {
+        twin.toggleAttribute('checked', element.checked);
+      } else if (name === 'input' && !/^(password|file|hidden)$/.test(element.type)) {
+        twin.setAttribute('value', element.value);
+      } else if (name === 'textarea') {
+        twin.textContent = element.value;
+      } else if (name === 'option') {
+        twin.toggleAttribute('selected', element.selected);
+      } else if (name === 'style' && element.sheet && !element.textContent.trim()) {
+        twin.textContent = [...element.sheet.cssRules].map(rule => rule.cssText).join('\n');
+      } else if (name === 'canvas') {
+        try {
+          const image = document.createElement('img');
+          for (const attribute of twin.attributes) image.setAttribute(attribute.name, attribute.value);
+          image.src = element.toDataURL();
+          changes.push(() => twin.replaceWith(image));
+        } catch { /* a cross-origin image taints the canvas */ }
+      }
+      if (element.shadowRoot) {
+        const template = document.createElement('template');
+        template.setAttribute('shadowrootmode', 'open');
+        template.innerHTML = element.shadowRoot.innerHTML;
+        copyState(element.shadowRoot, template.content);
+        changes.push(() => twin.prepend(template));
+      }
+    });
+    changes.forEach(change => change());
+  };
+  const copy = document.documentElement.cloneNode(true);
+  copyState(document.documentElement, copy);
+  for (const sheet of document.adoptedStyleSheets) {
+    const style = document.createElement('style');
+    style.textContent = [...sheet.cssRules].map(rule => rule.cssText).join('\n');
+    copy.querySelector('head').append(style);
+  }
+  return (document.doctype ? '<!DOCTYPE html>\n' : '') + copy.outerHTML;
+}"""
+# Queue each click a person makes, with a selector that finds the same element on replay.
+# The recorder polls this queue because CloakBrowser does not deliver Playwright binding calls.
+RECORD_CLICKS = r"""window.siteExportClicks = [];
+window.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  // A label click also clicks its control. Keep the label, since styled controls are often hidden.
+  const echo = event.target === window.siteExportLabelled;
+  const control = event.target.closest('label')?.control;
+  window.siteExportLabelled = control === event.target ? null : control;
+  setTimeout(() => { window.siteExportLabelled = null; });
+  if (echo) return;
+  const target = event.target.closest('a, button, input, select, option, label, summary, [role], [onclick]') || event.target;
+  const unique = selector => document.querySelectorAll(selector).length === 1;
+  const path = element => {
+    for (const name of ['id', 'data-testid', 'name', 'aria-label']) {
+      const value = element.getAttribute(name);
+      const selector = value && `${element.localName}[${name}=${JSON.stringify(value)}]`;
+      if (selector && unique(selector)) return selector;
+    }
+    if (!element.parentElement) return element.localName;
+    const position = [...element.parentElement.children].indexOf(element) + 1;
+    return `${path(element.parentElement)} > ${element.localName}:nth-child(${position})`;
+  };
+  const text = target.getAttribute('aria-label') || target.innerText || target.labels?.[0]?.innerText
+    || target.value || target.localName;
+  window.siteExportClicks.push(
+    {click: path(target), name: text.trim().replace(/\s+/g, ' ').slice(0, 80) || target.localName});
+}, true);"""
 
 
 @dataclass(frozen=True)
@@ -51,6 +126,7 @@ class Snapshot:
     links: list[str]
     states: list[dict] = field(default_factory=list)
     status: int = 200
+    resources: dict | None = None
 
 
 def looks_like_gate(title, password_input):
@@ -180,7 +256,20 @@ class StaticEngine:
                 pending.extend((target, html_base(frame, response.url)) for target in dom_assets(frame))
 
 
+def find_browser(value):
+    """Resolve a Chromium path, or the newest CloakBrowser build already on this machine."""
+    value = value or os.environ.get("SITE_EXPORT_BROWSER")
+    if value != "cloakbrowser":
+        return value
+    builds = [path for pattern in ("chrome.exe", "chrome", "Chromium.app/Contents/MacOS/Chromium")
+              for path in Path.home().glob(f".cloakbrowser/chromium-*/{pattern}")]
+    if not builds:
+        raise ValueError("no CloakBrowser build found in ~/.cloakbrowser. Pass the path to its executable.")
+    return str(max(builds, key=lambda path: [int(part) for part in re.findall(r"\d+", str(path))]))
+
+
 def browser_options(executable=None, *, headless=True, offline=False):
+    executable = find_browser(executable)
     return {
         "headless": headless,
         "args": BROWSER_NETWORK_ARGS + (["--disable-background-networking"] if offline else []),
@@ -188,10 +277,10 @@ def browser_options(executable=None, *, headless=True, offline=False):
     }
 
 
-def browser_context(browser, user_agent, timeout, *, viewport=None):
+def browser_context(browser, user_agent, timeout, *, session=None):
     context = browser.new_context(
         service_workers="block", accept_downloads=False, user_agent=user_agent,
-        viewport=viewport or {"width": 1440, "height": 900},
+        viewport={"width": 1440, "height": 900}, storage_state=session,
     )
     context.set_default_navigation_timeout(timeout * 1000)
     context.set_default_timeout(timeout * 1000)
@@ -213,6 +302,57 @@ def settle(page: Page, *, scroll: int = 0):
     if scroll:
         page.evaluate("window.scrollTo(0, 0)")
     page.wait_for_timeout(350)
+
+
+def page_html(page: Page):
+    try:
+        return page.evaluate(PAGE_HTML)
+    except BrowserError:
+        return page.content()  # a strict Trusted Types policy can refuse the full copy
+
+
+def idle(page: Page):
+    """Wait between checks while a person uses the recording window."""
+    page.wait_for_timeout(200)
+
+
+def write_private(path: Path, value):
+    """Save session cookies so that only this account can read them."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.unlink(missing_ok=True)
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+        json.dump(value, file)
+    temporary.replace(path)
+
+
+def login(url, session: Path, executable=None):
+    """Open a normal window for a person to sign in, then save the session they created."""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            headless=False, executable_path=find_browser(executable), ignore_default_args=["--enable-automation"],
+        )
+        context = browser.new_context(no_viewport=True, storage_state=session if session.is_file() else None)
+        cookies = []
+        storage = {}
+        print(f"Sign in in the browser window. Close it after {url} loads.", flush=True)
+        context.new_page().goto(url, wait_until="commit")
+        # Poll instead of calling storage_state(), which opens a helper tab for each origin.
+        while browser.is_connected() and context.pages:
+            try:
+                idle(context.pages[0])
+                cookies = context.cookies()
+                for page in context.pages:
+                    storage[origin(page.url)] = page.evaluate(
+                        "() => Object.entries(localStorage).map(([name, value]) => ({name, value}))")
+            except (BrowserError, IndexError):
+                continue  # a page is between documents, or the window just closed
+    if origin(url) not in storage or not (cookies or any(storage.values())):
+        raise ValueError(f"the window closed before sign-in reached {origin(url)}. Nothing was saved. "
+                         "Run login again and wait for the site itself to load.")
+    write_private(session, {"cookies": cookies, "origins": [
+        {"origin": site, "localStorage": items} for site, items in storage.items() if items]})
+    print(f"Saved the session to {session}. Keep this file private: it can open your account.")
 
 
 def assert_number(locator, expected, timeout_ms):
@@ -256,12 +396,15 @@ def perform_action(page: Page, action: Action, timeout=35):
 class BrowserEngine:
     name = "browser"
 
-    def __init__(self, network: Network, page_origins, prefix, executable, scroll_steps):
+    def __init__(self, network: Network, page_origins, prefix, executable, scroll_steps,
+                 *, session=None, headless=True):
         self.network = network
         self.page_origins = page_origins
         self.prefix = prefix
         self.executable = executable
         self.scroll_steps = scroll_steps
+        self.session = Path(session) if session else None
+        self.headless = headless
         self.playwright = None
         self.browser = None
         self.context = None
@@ -269,8 +412,12 @@ class BrowserEngine:
     def __enter__(self):
         try:
             self.playwright = sync_playwright().start()
-            self.browser = self.playwright.chromium.launch(**browser_options(self.executable))
-            self.context = browser_context(self.browser, self.network.user_agent, self.network.limits.timeout)
+            self.browser = self.playwright.chromium.launch(
+                **browser_options(self.executable, headless=self.headless))
+            self.context = browser_context(self.browser, self.network.user_agent, self.network.limits.timeout,
+                                           session=self.session)
+            if self.session:
+                self.network.session = self.context
             self.context.route("**/*", self._route)
             self.context.route_web_socket("**/*", self._websocket)
             return self
@@ -279,6 +426,11 @@ class BrowserEngine:
             raise
 
     def __exit__(self, *_):
+        try:
+            if self.network.session and not self.network.session_expired:
+                write_private(self.session, self.context.storage_state())
+        except BrowserError:
+            pass  # the browser is already gone, so the previous session file stands
         try:
             if self.context:
                 self.context.close()
@@ -309,7 +461,8 @@ class BrowserEngine:
         if main_document:
             if not self.page_allowed(request.url):
                 self.network.gap(request.url, "document_out_of_scope", kind="document")
-                route.abort("blockedbyclient")
+                # "aborted" keeps a person's recording window on the current page.
+                route.abort("blockedbyclient" if self.headless else "aborted")
                 return
         headers = request.headers
         response = self.network.fetch(request.url, method=request.method, headers=headers, kind=kind)
@@ -339,8 +492,7 @@ class BrowserEngine:
                             self.network.archive.read(target), DOCUMENT_MIMES[content_type], [],
                             status=target.status)
         page = self.context.new_page()
-        page.on("dialog", lambda dialog: dialog.dismiss())
-        page.on("pageerror", lambda error: self.network.gap(page.url, "javascript_error", str(error), kind="page"))
+        resources = self._watch(page)
         original_fragment = urlsplit(url).fragment
         final_navigation = target.url + ("#" + original_fragment if original_fragment else "")
         try:
@@ -351,11 +503,8 @@ class BrowserEngine:
                 self.network.hold_access(origin(page.url), "login or challenge page")
                 self.network.gap(page.url, "access_page", title, kind="document")
                 return None
-            body = page.content()
-            links = self._page_links(page)
-            if screenshot_dir:
-                self._screenshot(page, screenshot_dir / f"{page_id}.png")
-            snapshot = Snapshot(page.url, title, body.encode("utf-8"), ".html", links, status=target.status)
+            snapshot = self._snapshot(page, title, screenshot_dir, page_id, target.status)
+            snapshot.resources = dict(resources)
             previous_failed = False
             for number, action in enumerate(actions, 1):
                 state_id = f"{page_id}-{number:02}"
@@ -366,10 +515,7 @@ class BrowserEngine:
                 else:
                     try:
                         perform_action(page, action, self.network.limits.timeout)
-                        state.update({"status": "captured", "url": page.url, "body": page.content()})
-                        snapshot.links.extend(self._page_links(page))
-                        if screenshot_dir:
-                            self._screenshot(page, screenshot_dir / f"{state_id}.png")
+                        self._save_state(page, snapshot, state, screenshot_dir)
                     except (BrowserError, ValueError) as error:
                         state.update({"status": "failed", "detail": str(error)})
                         previous_failed = True
@@ -383,6 +529,82 @@ class BrowserEngine:
             return None
         finally:
             page.close()
+
+    def record(self, url, screenshot_dir, next_id):
+        """Yield pages a person visits, with each click saved as a replayable state."""
+        events = deque()
+        current = {}
+
+        def watch(page):
+            resources = self._watch(page)
+            page.on("request", lambda request: events.append(("leave", page, None))
+                    if request.is_navigation_request() and request.frame == page.main_frame else None)
+            page.on("domcontentloaded", lambda _: events.append(("load", page, resources)))
+
+        self.context.on("page", watch)
+        self.context.add_init_script(RECORD_CLICKS)
+        self.context.new_page().goto(url, wait_until="domcontentloaded")
+        while events or self.context.pages:
+            if not events:
+                try:
+                    idle(self.context.pages[0])
+                    for page in self.context.pages:
+                        for frame in page.frames:
+                            kind = "click" if frame == page.main_frame else "frame click"
+                            clicks = frame.evaluate("() => (window.siteExportClicks || []).splice(0)")
+                            events.extend((kind, page, click) for click in clicks)
+                except (BrowserError, IndexError):
+                    pass  # a tab closed or changed document; the loop condition decides what is left
+                continue
+            kind, page, value = events.popleft()
+            try:
+                if kind == "load":
+                    if page in current:
+                        yield current.pop(page)
+                    if not self.page_allowed(page.url):
+                        continue
+                    settle(page)
+                    page_id = next_id()
+                    snapshot = self._snapshot(page, page.title(), screenshot_dir, page_id, 200)
+                    snapshot.resources = dict(value)
+                    current[page] = page_id, snapshot
+                elif kind == "frame click":
+                    self.network.gap(page.url, "iframe_step_not_replayable", value["name"], kind="record")
+                elif kind == "click" and page in current:
+                    settle(page)
+                    if any(later == "leave" and other == page for later, other, _ in events):
+                        continue  # the click opened another document, which gets its own record
+                    page_id, snapshot = current[page]
+                    state = {"id": f"{page_id}-{len(snapshot.states) + 1:02}",
+                             **asdict(Action(expect=None, **value))}
+                    self._save_state(page, snapshot, state, screenshot_dir)
+                    snapshot.states.append(state)
+                    print(f"Recorded step: {state['name']}", flush=True)
+            except BrowserError as error:
+                if not page.is_closed():
+                    self.network.gap(page.url, "recording_step_failed", str(error), kind="record")
+        yield from current.values()
+
+    def _watch(self, page):
+        resources = Counter(good=0, bad=0)
+        page.on("dialog", lambda dialog: dialog.dismiss())
+        page.on("pageerror", lambda error: self.network.gap(page.url, "javascript_error", str(error), kind="page"))
+        page.on("response", lambda response: resources.update(["good" if response.status < 400 else "bad"]))
+        page.on("requestfailed", lambda _: resources.update(["bad"]))
+        return resources
+
+    def _snapshot(self, page, title, screenshot_dir, page_id, status):
+        body = page_html(page).encode("utf-8")
+        links = self._page_links(page)
+        if screenshot_dir:
+            self._screenshot(page, screenshot_dir / f"{page_id}.png")
+        return Snapshot(page.url, title, body, ".html", links, status=status)
+
+    def _save_state(self, page, snapshot, state, screenshot_dir):
+        state.update({"status": "captured", "url": page.url, "body": page_html(page)})
+        snapshot.links.extend(self._page_links(page))
+        if screenshot_dir:
+            self._screenshot(page, screenshot_dir / f"{state['id']}.png")
 
     def _screenshot(self, page, path):
         try:

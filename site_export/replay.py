@@ -1,16 +1,51 @@
 """Replay recorded URLs offline and verify archive integrity or browser behavior."""
 
+import base64
 import hashlib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from zipfile import ZipFile
 
+from lxml import etree
 from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import sync_playwright
 
 from .crawl import read_jsonl, write_json
-from .engines import Action, browser_context, browser_options, perform_action, settle
+from .engines import Action, browser_context, browser_options, page_html, parse_html, perform_action, settle
 from .policy import crawl_url
+
+SCREENSHOT_REVIEW = 0.98
+# Share of pixels that match within a small tolerance. Chromium decodes the PNGs, so no image library is needed.
+PIXEL_MATCH = """async (images) => {
+  const [a, b] = await Promise.all(images.map(async data => {
+    const image = new Image();
+    image.src = 'data:image/png;base64,' + data;
+    await image.decode();
+    const canvas = new OffscreenCanvas(image.width, image.height);
+    const context = canvas.getContext('2d');
+    context.drawImage(image, 0, 0);
+    return context.getImageData(0, 0, image.width, image.height);
+  }));
+  if (a.width !== b.width || a.height !== b.height) return 0;
+  let same = 0;
+  for (let i = 0; i < a.data.length; i += 4) {
+    same += [0, 1, 2].every(c => Math.abs(a.data[i + c] - b.data[i + c]) <= 16);
+  }
+  return same / (a.width * a.height);
+}"""
+
+
+def page_text(body):
+    """Return the readable words of an HTML document, for search and comparison."""
+    try:
+        document = parse_html(body)
+    except etree.LxmlError:
+        return ""
+    for template in document.xpath("//template[@shadowrootmode]"):
+        template.drop_tag()
+    etree.strip_elements(document, etree.Comment, "script", "style", "noscript", "template", with_tail=False)
+    return " ".join(" ".join(document.itertext()).split())
 
 
 def inspect_archive(root):
@@ -111,21 +146,39 @@ def compare_screenshot(page, root, record, result):
         baseline = (root / record["screenshot"]).read_bytes()
         observed = page.screenshot(animations="disabled", timeout=10000)
         result["viewport_screenshot_matches"] = baseline == observed
+        result["screenshot_match"] = 1.0
+        if baseline != observed:
+            blank = page.context.new_page()  # the replayed page's own security policy could block this
+            try:
+                images = [base64.b64encode(image).decode() for image in (baseline, observed)]
+                result["screenshot_match"] = round(blank.evaluate(PIXEL_MATCH, images), 4)
+            finally:
+                blank.close()
 
 
-def check_page(context, root, record, scroll_steps, timeout=35):
+def compare_text(page, root, record, result):
+    saved = page_text((root / record["snapshot"]).read_bytes()).split()
+    replayed = page_text(page_html(page).encode("utf-8")).split()
+    result["text_match"] = round(SequenceMatcher(None, saved, replayed, autojunk=False).ratio(), 4)
+
+
+def check_page(context, root, record, scroll_steps, timeout=35, known_gaps=frozenset()):
     phase = 0
     request_phases = {}
     failed_requests = defaultdict(dict)
     js_errors = defaultdict(list)
+    replayed = Counter(good=0, bad=0)
     page = context.new_page()
 
     def on_failed(request):
         failed_requests[request_phases.pop(request, phase)].setdefault(request.url, request.failure)
+        replayed.update(["bad"] if phase == 0 else [])
 
     page.on("request", lambda request: request_phases.update({request: phase}))
     page.on("requestfinished", lambda request: request_phases.pop(request, None))
     page.on("requestfailed", on_failed)
+    page.on("response", lambda response: replayed.update(
+        ["good" if response.status < 400 else "bad"] if phase == 0 else []))
     page.on("pageerror", lambda error: js_errors[phase].append(str(error)))
     result = {"url": record["url"], "states": [], "status": "passed"}
     blocked = None
@@ -136,7 +189,11 @@ def check_page(context, root, record, scroll_steps, timeout=35):
                 raise ValueError("offline navigation did not return a successful HTTP response")
             settle(page, scroll=scroll_steps)
             compare_screenshot(page, root, record, result)
-            if result.get("viewport_screenshot_matches") is False:
+            compare_text(page, root, record, result)
+            result["resources"] = {"replay": dict(replayed)}
+            if record.get("resources"):
+                result["resources"]["capture"] = record["resources"]
+            if result.get("screenshot_match", 1) < SCREENSHOT_REVIEW:
                 result["status"] = "review"
         except (BrowserError, OSError, ValueError) as error:
             result.update(status="failed", error=str(error))
@@ -155,6 +212,7 @@ def check_page(context, root, record, scroll_steps, timeout=35):
             try:
                 play_state(page, state, timeout)
                 compare_screenshot(page, root, state, state_result)
+                compare_text(page, root, state, state_result)
             except (BrowserError, OSError, ValueError) as error:
                 state_result.update(status="failed", detail=str(error))
                 result["status"] = "failed"
@@ -168,7 +226,9 @@ def check_page(context, root, record, scroll_steps, timeout=35):
             evidence["failed_requests"] = failed_requests[phase]
         if phase in js_errors:
             evidence["javascript_errors"] = js_errors[phase]
-        if (phase in failed_requests or phase in js_errors) and evidence["status"] == "passed":
+        # The capture already reported requests it skipped, such as analytics on another origin.
+        unexpected = failed_requests[phase].keys() - known_gaps if phase in failed_requests else ()
+        if (unexpected or phase in js_errors) and evidence["status"] == "passed":
             evidence["status"] = "review"
     if result["status"] == "passed" and any(state["status"] != "passed" for state in result["states"]):
         result["status"] = "review"
@@ -182,6 +242,8 @@ def verify(root, executable, timeout, archive_only, max_pages):
         return 0 if result["recorded_responses"] else 1
     report, pages = load_bundle(root)
     result["pages"] = []
+    gaps = root / "gaps.jsonl"
+    known_gaps = {gap["url"] for gap in read_jsonl(gaps)} if gaps.is_file() else set()
     html_pages = [page for page in pages if page["snapshot"].endswith(".html")]
     if html_pages:
         with sync_playwright() as playwright:
@@ -189,7 +251,8 @@ def verify(root, executable, timeout, archive_only, max_pages):
             try:
                 context = offline_context(browser, root, report, timeout)
                 for page in html_pages[:max_pages]:
-                    result["pages"].append(check_page(context, root, page, report["scroll_steps"], timeout))
+                    result["pages"].append(check_page(context, root, page, report["scroll_steps"], timeout,
+                                                      known_gaps))
             finally:
                 browser.close()
     result["html_pages_not_checked"] = max(0, len(html_pages) - max_pages)

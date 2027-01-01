@@ -216,7 +216,7 @@ class CaptureTest(unittest.TestCase):
 
     def test_archive_survives_missing_pandoc(self):
         bundle = self.root / "no-pandoc"
-        with patch.dict(os.environ, {"PATH": str(self.root)}):
+        with patch.dict(os.environ, {"PATH": str(self.root), "PYPANDOC_PANDOC": str(self.root / "none")}):
             result = self.cli("capture", self.base + "/lessons/intro", "--out", bundle,
                               "--engine", "static", "--no-sitemap", "--delay", 0)
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))

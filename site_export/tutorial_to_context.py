@@ -33,6 +33,11 @@ CONTENT_XPATH = (
 )
 
 
+KEPT_ATTRIBUTES = {"href", "src", "alt", "title", "colspan", "rowspan", "start", "class"}
+CODE_LANGUAGE = re.compile(r"(?:^|\s)(?:language|lang|highlight-source|highlight)-([\w+#.-]+)")
+PERMALINKS = {"", "#", "¶", "§", "🔗", "\u200b", "link", "permalink"}
+
+
 def web_url(value, base=""):
     if not value:
         return None
@@ -85,6 +90,65 @@ def local_target(root, path, reference):
     return None
 
 
+def find_pandoc():
+    """Find Pandoc on PATH or inside the optional pypandoc_binary package."""
+    found = shutil.which("pandoc")
+    if not found:
+        try:
+            import pypandoc
+            found = pypandoc.get_pandoc_path()
+        except (ImportError, OSError):
+            pass
+    return found
+
+
+def plain_code(block):
+    """Reduce a highlighted code block to its text and language, without line numbers."""
+    wrappers = [block, *block.iterdescendants("code"), *list(block.iterancestors("div", "figure"))[:2]]
+    language = next((match[1] for item in wrappers if (match := CODE_LANGUAGE.search(item.get("class", "")))), "")
+    for element in block.xpath(
+        ".//*[contains(@class, 'line-number') or contains(@class, 'linenumber') or contains(@class, 'lineno')]"
+    ):
+        element.drop_tree()
+    for element in block.xpath(".//br | .//div"):
+        # Some highlighters end a line with <br>, a <div>, or both instead of a newline.
+        if element.tag == "br" or not (element.find(".//br") is not None or element.text_content().endswith("\n")):
+            element.tail = "\n" + (element.tail or "").removeprefix("\n")
+    text = block.text_content()
+    tail = block.tail
+    block.clear()
+    block.tail = tail
+    code = etree.SubElement(block, "code")
+    code.text = text
+    if language:
+        block.set("class", language)
+
+
+def clean_lesson(main):
+    """Drop page furniture and presentation so that the Markdown holds only lesson content."""
+    for template in main.xpath(".//template[@shadowrootmode]"):
+        template.drop_tag()
+    for element in main.xpath(
+        ".//script | .//style | .//nav | .//footer | .//form | "
+        ".//noscript | .//template | .//button | .//*[@hidden] | .//*[@role='navigation'] | "
+        ".//*[@role='search'] | .//*[@role='dialog'] | .//dialog | "
+        ".//*[@aria-hidden='true'][self::span or self::svg or self::i or self::a]"
+    ):
+        element.drop_tree()
+    for drawing in main.xpath(".//svg"):
+        # Keep a diagram's labels. An icon has none.
+        labels = flat_text(" ".join(item.text_content() for item in drawing.xpath(".//text | .//foreignobject")))
+        drawing.tail = (f" {labels} " if labels else "") + (drawing.tail or "")
+        drawing.drop_tree()
+    for anchor in main.xpath("(.//h1 | .//h2 | .//h3 | .//h4 | .//h5 | .//h6)//a[starts-with(@href, '#')]"):
+        if flat_text(anchor.text_content()).casefold() in PERMALINKS:
+            anchor.drop_tree()
+        else:
+            anchor.drop_tag()
+    for block in main.xpath(".//pre"):
+        plain_code(block)
+
+
 def read_html(path, root, output, filenames, xpath, source_override):
     parser = html.HTMLParser(no_network=True)
     tree = html.document_fromstring(path.read_bytes(), parser=parser)
@@ -106,18 +170,16 @@ def read_html(path, root, output, filenames, xpath, source_override):
     if main is None:
         raise ValueError("HTML has no body")
 
-    for element in main.xpath(
-        ".//script | .//style | .//nav | .//footer | .//form | "
-        ".//noscript | .//template | .//button | .//*[@hidden] | .//*[@role='navigation']"
-    ):
-        element.drop_tree()
-
+    clean_lesson(main)
     title = flat_text(main.xpath("string((.//h1)[1])"))
     title = title or flat_text(tree.xpath("string((//title)[1])")) or path.stem
     for element in main.xpath(".//a[@href] | .//img[@src or @data-src]"):
         is_image = element.tag == "img"
         attribute = "src" if is_image else "href"
-        original = (element.get(attribute) or element.get("data-src") or "").strip()
+        original = (element.get(attribute) or "").strip()
+        if is_image and (not original or original.startswith("data:")):
+            original = element.get("data-src", "").strip()  # lazy loaders start with a placeholder
+            element.attrib.pop("src", None)
         if not original or original.startswith("#"):
             continue
         target = local_target(root, path, original)
@@ -139,8 +201,13 @@ def read_html(path, root, output, filenames, xpath, source_override):
         else:
             element.attrib.pop(attribute, None)
 
+    for element in main.iter(etree.Element):
+        for name in set(element.attrib) - KEPT_ATTRIBUTES:
+            del element.attrib[name]
+        if element.tag != "pre":
+            element.attrib.pop("class", None)
     result = subprocess.run(
-        ["pandoc", "--sandbox", "--from=html", "--to=gfm", "--wrap=none"],
+        [find_pandoc(), "--sandbox", "--from=html-native_divs-native_spans", "--to=gfm", "--wrap=none"],
         input=html.tostring(main, encoding="unicode"),
         text=True,
         encoding="utf-8",
@@ -187,8 +254,8 @@ def export(input_path, output, xpath, source_map):
     }
     if not filenames:
         raise ValueError("no supported documents found")
-    if any(item.suffix.lower() in {".html", ".htm"} for item in filenames) and not shutil.which("pandoc"):
-        raise ValueError("Pandoc is required for HTML conversion. Install it and add it to PATH.")
+    if any(item.suffix.lower() in {".html", ".htm"} for item in filenames) and not find_pandoc():
+        raise ValueError("Pandoc is required for HTML conversion. Run `python -m pip install pypandoc_binary`.")
     (output / "pages").mkdir(parents=True)
     records = []
     for document, filename in filenames.items():
@@ -242,7 +309,7 @@ def export(input_path, output, xpath, source_map):
     with (output / "manifest.jsonl").open("w", encoding="utf-8") as manifest:
         for record in records:
             manifest.write(json.dumps(record, ensure_ascii=False) + "\n")
-    print(f"Converted {len(successes)} of {len(records)} documents. Index: {output / 'INDEX.md'}")
+    print(f"Converted {len(successes)} of {len(records)} documents.")
     return 1 if failures else 0
 
 

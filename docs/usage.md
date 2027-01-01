@@ -24,9 +24,41 @@ See `site-export capture --help` for request, resource, byte, and time budgets.
 - `--engine static` captures HTTP documents and discoverable resources such as images and CSS dependencies. It skips JavaScript execution.
 - `--engine auto` is the default. It tries Chromium and records a fallback if it continues with static capture.
 
-Site Export honors robots rules and retry deadlines. The browser uses a fresh session, and capture skips state-changing requests and direct audio or video downloads. Coverage depends on the pages and interactions available within the scope.
+Pass `--browser-executable` to use another Chromium build, or set `SITE_EXPORT_BROWSER` to make it the default. The value `cloakbrowser` selects the newest build in `~/.cloakbrowser`. Site Export still sends its own `SiteExport` user agent. CloakBrowser hides page errors, so captures made with it omit `javascript_error` gaps.
 
-## Record browser interactions
+Site Export honors robots rules and retry deadlines. The browser uses a fresh session unless you pass `--session`, and capture skips state-changing requests and direct audio or video downloads. Coverage depends on the pages and interactions available within the scope.
+
+## Capture a site that needs an account
+
+Use an account you hold, on a site whose terms let you keep a copy. Sign in once by hand:
+
+```sh
+site-export login "https://lessons.example.org/" --session ~/.site-export/lessons.json
+```
+
+Close the window after the site loads. The session file can open your account, so keep it private and outside any repository or bundle. Then pass it to `capture` or `record`:
+
+```sh
+site-export capture "https://lessons.example.org/" --session ~/.site-export/lessons.json --out lessons
+```
+
+Session cookies go only to the origins that set them. They never enter the bundle, but the pages do, so check a signed-in bundle for private content before you share it. Capture skips sign-out links and records pages your account cannot open as `access_denied` gaps.
+
+If the session expires or the site starts refusing it, capture stops and keeps the remaining pages queued. Run `login` again, then `resume` the bundle.
+
+Two kinds of sign-in are not supported: sites that keep the session in IndexedDB, and apps that load lessons through POST requests or an `Authorization` header. Their pages appear in `gaps.jsonl`.
+
+## Record a lesson by hand
+
+Use `record` when the sequence matters or is hard to describe in a scenario file.
+
+```sh
+site-export record "https://lessons.example.org/unit-1" --out unit-1
+```
+
+Work through the lesson in the window, then close it. Each document becomes a page, and each click becomes a step with its own snapshot and screenshot. `verify` and `replay --state` run the same steps offline. Typed text, drag gestures, and clicks inside iframes are not recorded as steps.
+
+## Script browser interactions
 
 Pass `--scenario scenario.json` to browser capture for read-only interactions that need a click. The JSON maps page paths or URLs to ordered steps.
 
@@ -74,7 +106,17 @@ site-export verify guide-bundle --archive-only
 site-export verify guide-bundle
 ```
 
-Archive-only verification checks saved response attachments without launching Chromium. Browser verification replays captured HTML pages, runs scenario assertions, and writes `verification.json` with page and step results, failed requests, and available screenshot comparisons. Requests absent from the archive are blocked during replay.
+Archive-only verification checks saved response attachments without launching Chromium. Browser verification replays captured HTML pages, runs scenario assertions, and writes `verification.json` with page and step results and failed requests. Requests absent from the archive are blocked during replay.
+
+Each page and step also gets scores that compare the capture with its replay:
+
+| Field | Meaning |
+| --- | --- |
+| `screenshot_match` | Share of matching pixels, from 0 to 1. A page below 0.98 is marked `review`. |
+| `text_match` | Similarity of the readable text, from 0 to 1. |
+| `resources` | Responses that loaded (`good`) or failed (`bad`) during capture and replay. |
+
+A request that capture already listed in `gaps.jsonl`, such as blocked analytics, does not mark a page for review.
 
 Browser verification checks up to 50 HTML pages by default. Increase `--max-pages` for a larger bundle and check `html_pages_not_checked` in the report.
 
@@ -87,6 +129,33 @@ site-export context guide-bundle --question "How do I configure the client?" --t
 ```
 
 The command ranks sections by word matches, preserves whole sections, and includes identifiable prerequisites and warnings when they fit. It uses a conservative UTF-8 byte ceiling for the budget. Pass a new file path to `--out` or omit it to write Markdown to standard output. When sharing the reading file, preserve its relative location to the bundle so links to Markdown, snapshots, screenshots, and archived images still resolve.
+
+## Save plain HTML
+
+```sh
+site-export html guide-bundle --out guide-html
+site-export html guide-bundle --out guide-single --single-file
+site-export html guide-bundle --out step --single-file --state page-0001-02
+```
+
+The first form writes a folder whose pages link to each other and to saved resources. `--single-file` embeds resources in each page, and `--state` exports one page or interaction state. Exports show each page as it was captured, without scripts. Use `replay` for working interactions.
+
+Audit this export, or one from another tool, with `check-links`:
+
+```sh
+site-export check-links guide-html
+```
+
+It prints JSON that separates `broken` local links, `unrewritten` links to the original site, and `external` links. It exits with status 1 if it finds broken or unrewritten links. Links to pages you did not capture count as unrewritten. Add `--site https://docs.example.org` for exports without canonical links.
+
+## Exchange WACZ files
+
+```sh
+site-export wacz guide-bundle --out guide.wacz
+site-export import lesson.wacz --out lesson-bundle
+```
+
+Open a `.wacz` file in [ReplayWeb.page](https://replayweb.page). Import accepts archives from Browsertrix and ArchiveWeb.page, checks their hashes, and renders each listed page from the archive without contacting the site. The result is a normal bundle, so `verify`, `context`, and `html` all work on it. Import skips audio, video, and Brotli-compressed responses.
 
 ## Bundle files
 

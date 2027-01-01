@@ -1,5 +1,6 @@
 """Apply capture policy before fetching URLs and record allowed responses."""
 
+import re
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import httpx
+from playwright.sync_api import Error as BrowserError
 
 from . import __version__
 from .archive import Archive, RecordedResponse
@@ -27,6 +29,7 @@ REMOVED_HEADERS = {
 }
 ACCESS_STATUS = {401, 403, 429, 451}
 TEMPORARY_STATUS = {429, 502, 503, 504}
+SIGN_IN = re.compile(r"(?<![a-z])(?:log|sign)[-_]?in\b|/(?:auth|oauth2?|sso|saml|access)\b", re.I)
 
 
 def retry_deadline(value, now, failures):
@@ -67,8 +70,14 @@ class ResponseTooLarge(Refused):
 
 
 class Network:
-    def __init__(self, archive: Archive, allowed_origins: set[str], limits: Limits, contact: str):
+    def __init__(self, archive: Archive, allowed_origins: set[str], limits: Limits, contact: str,
+                 *, home="", offline=False):
         self.archive = archive
+        self.home = home
+        self.offline = offline
+        self.session = None  # the signed-in BrowserContext, set by BrowserEngine
+        self.session_expired = False
+        self.sign_in_url = ""
         self.allowed_origins = allowed_origins
         self.limits = limits
         self.deadline = time.monotonic() + limits.seconds
@@ -97,7 +106,7 @@ class Network:
                 self.user_agent = next((item["value"] for item in request["headers"]
                                         if item["name"] == "user-agent"), self.user_agent)
             variant = tuple(sorted((item["name"], item["value"]) for item in request["headers"]
-                                   if item["name"] in FORWARDED_HEADERS))
+                                   if item["name"] in FORWARDED_HEADERS and not offline))
             self.responses[(request["method"], request["url"], variant)] = RecordedResponse(
                 request["url"], request["method"], response["status"],
                 {item["name"]: item["value"] for item in response["headers"]},
@@ -141,13 +150,52 @@ class Network:
             self.archive.set("request_after", self.request_after)
 
     def _stream(self, method, url, headers):
-        # A standalone Request omits the client's cookie jar and any user credentials.
+        # A standalone Request omits the client's cookie jar. Session cookies go on the wire
+        # only: callers archive the headers they passed in, never this copy.
         forward = {"user-agent": self.user_agent, "accept-encoding": "identity", **headers}
+        if self.session:
+            cookies = self.session.cookies(url)
+            if cookies:
+                forward["cookie"] = "; ".join(f"{item['name']}={item['value']}" for item in cookies)
         request = httpx.Request(method, url, headers=forward)
         try:
-            return self.client.send(request, stream=True)
+            response = self.client.send(request, stream=True)
+            if self.session:
+                self._keep_cookies(response)
+            return response
         finally:
             self.client.cookies.clear()
+
+    def _keep_cookies(self, response):
+        """Apply refreshed session cookies so a long crawl stays signed in."""
+        for item in response.cookies.jar:
+            try:
+                self.session.add_cookies([{
+                    "name": item.name, "value": item.value or "", "path": item.path,
+                    "domain": item.domain if item.domain_specified else response.url.host,
+                    "expires": item.expires or -1, "secure": item.secure,
+                    "httpOnly": item.has_nonstandard_attr("HttpOnly"),
+                }])
+            except BrowserError:
+                continue  # Chromium rejected the cookie, as it would on a normal visit.
+
+    def _check_session(self, site, target=""):
+        """After a refusal or redirect, tell a rejected session from one closed page.
+
+        If the start page is refused too, pause the origin and keep its pages queued for resume.
+        """
+        if target and not SIGN_IN.search(target):
+            return
+        self.sign_in_url = target or self.home
+        if not self.session or self.session_expired:
+            return
+        self._begin(origin(self.home))
+        with closing(self._stream("GET", self.home, {"accept": "text/html"})) as response:
+            self.session_expired = (response.status_code in {401, 403}
+                                    or bool(SIGN_IN.search(response.headers.get("location", ""))))
+        if self.session_expired:
+            self._hold(site, "the site no longer accepts the saved session", time.time(), 0)
+            self.deferred += 1
 
     def _read(self, response, limit):
         size = response.headers.get("content-length", "")
@@ -213,6 +261,7 @@ class Network:
                     if code in REDIRECT_CODES and response.headers.get("location"):
                         redirect = normalize_url(response.headers["location"], url)
                         if origin(redirect) != site:
+                            self._check_session(site, redirect)
                             raise Refused("robots.txt redirected outside its origin")
                         url = redirect
                         continue
@@ -220,6 +269,11 @@ class Network:
                         result = Robots()
                     elif code == 200:
                         content_type = mime_type(response.headers.get("content-type", ""))
+                        if self.session and content_type == "text/html":
+                            # Signed-in apps often answer unknown paths with their own page.
+                            self.gap(url, "robots_not_published", kind="robots", status=code)
+                            result = Robots()
+                            break
                         if content_type and content_type != "text/plain":
                             raise Refused(f"unexpected robots.txt Content-Type: {content_type}")
                         result = Robots.parse(self._read(response, 1024 * 1024),
@@ -238,7 +292,7 @@ class Network:
             self.gap(url, "robots_unavailable", str(error), kind="robots", retryable=True)
         except (httpx.HTTPError, Refused, ValueError) as error:
             self.gap(url, "robots_unavailable", str(error), kind="robots",
-                     retryable=bool(self.budget_reason))
+                     retryable=bool(self.budget_reason) or site in self.paused_origins)
         self.robots_by_origin[site] = result
         return result
 
@@ -259,6 +313,11 @@ class Network:
         if media_url(url) or kind == "media":
             self.gap(url, "media_skipped", kind=kind)
             return None
+        if self.offline:
+            record = self.responses.get((method, url, ()))
+            if record is None:
+                self.gap(url, "not_in_archive", kind=kind)
+            return record
         if self._held(site):
             self.gap(url, "origin_paused", self.paused_origins[site], kind=kind,
                      retryable=self.holds[site]["until"] is not None)
@@ -293,6 +352,12 @@ class Network:
         started = time.monotonic()
         with closing(self._stream(method, url, headers)) as response:
             code = response.status_code
+            if self.session and code in {401, 403}:
+                # A signed-in account can lack access to one page or API. Keep crawling the rest.
+                if kind == "document":
+                    self._check_session(site)
+                self.gap(url, "access_denied", status=code, kind=kind, retryable=self.session_expired)
+                return None
             if code in ACCESS_STATUS or code in TEMPORARY_STATUS:
                 self._pause(site, response)
                 self.gap(url, "access_or_rate_limit", self.paused_origins[site], code, kind,
@@ -308,7 +373,9 @@ class Network:
             if code in REDIRECT_CODES and clean_headers.get("location"):
                 target = normalize_url(clean_headers["location"], url, keep_fragment=True)
                 if origin(target) not in self.allowed_origins:
-                    self.gap(target, "redirect_out_of_scope", kind=kind)
+                    if kind == "document":
+                        self._check_session(site, target)
+                    self.gap(target, "redirect_out_of_scope", kind=kind, retryable=self.session_expired)
                     return None
                 clean_headers["location"] = target
             if method == "GET" and 200 <= code < 300 and code not in {204, 205}:

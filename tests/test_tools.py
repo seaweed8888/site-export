@@ -1,0 +1,331 @@
+"""Tests for signed-in capture, recording, WACZ exchange, HTML export, and lesson text."""
+
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.cookies import SimpleCookie
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlsplit
+from zipfile import ZipFile
+
+from playwright.sync_api import BrowserType, sync_playwright
+
+from site_export import cli, engines
+from site_export.engines import page_html
+from site_export.tutorial_to_context import CONTENT_XPATH, export
+from tests.test_capture import PNG, Fixture
+
+EXECUTABLE = os.environ.get("SITE_EXPORT_TEST_BROWSER")
+LESSON = """<!doctype html><html><head><title>Lesson</title><style id="rules"></style>
+<link rel="stylesheet" href="/assets/site.css"></head><body><main><h1>Lesson</h1>
+<img src="/assets/logo.png" srcset="/assets/logo.png 1x, /assets/background.png 2x" alt="Logo">
+<label><input type="checkbox" id="agree"> Agree</label><input id="name"><canvas id="drawing" width="4" height="4"></canvas>
+<div id="host"></div><button id="reveal">Reveal answer</button><p id="answer" hidden>Forty two</p>
+<a id="next" href="/next">Next lesson</a><a href="/logout">Log out</a><a href="/partner">Partner</a></main><script>
+document.querySelector('#rules').sheet.insertRule('h1 { color: rgb(1, 2, 3); }');
+document.querySelector('#host').attachShadow({mode: 'open'}).innerHTML = '<p>Shadow note</p>';
+document.querySelector('#drawing').getContext('2d').fillRect(0, 0, 4, 4);
+document.querySelector('#reveal').onclick = () => { document.querySelector('#answer').hidden = false; };
+</script></body></html>"""
+
+
+def have_browser():
+    if EXECUTABLE or os.environ.get("SITE_EXPORT_REQUIRE_BROWSER"):
+        return True
+    with sync_playwright() as playwright:
+        return Path(playwright.chromium.executable_path).is_file()
+
+
+class Members(Fixture):
+    """A site that sends every signed-out request to a sign-in page on another origin."""
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        cookies = SimpleCookie(self.headers.get("Cookie", ""))
+        token = cookies["token"].value if "token" in cookies else ""
+        self.server.hits.append((path, token))
+        if path == "/signin":
+            return self.send_payload(302, "text/html", "", Location="/", Set_Cookie="token=first-secret; Path=/; HttpOnly")
+        if token not in self.server.tokens:
+            return self.send_payload(302, "text/html", "", Location=self.server.sign_in)
+        if path == "/partner":
+            return self.send_payload(302, "text/html", "", Location=self.server.sign_in.replace("/access", "/login"))
+        if path == "/refresh.js":
+            return self.send_payload(200, "application/javascript", "1", Set_Cookie="token=renewed-secret; Path=/; HttpOnly")
+        pages = {"/": LESSON.replace("</head>", '<script src="/refresh.js"></script></head>'),
+                 "/next": "<main><h1>Next lesson</h1><p>Members only text.</p></main>",
+                 "/robots.txt": "<main>Not found</main>", "/logout": "signed out"}
+        if path != "/robots.txt" and self.server.blocking and "/next" in [hit for hit, _ in self.server.hits]:
+            return self.send_payload(403, "text/html", "blocked")
+        if path in pages:
+            return self.send_payload(200, "text/html", pages[path])
+        if path == "/assets/site.css":
+            return self.send_payload(200, "text/css", "main { background: url(logo.png); }")
+        if path.endswith(".png"):
+            return self.send_payload(200, "image/png", PNG)
+        return self.send_payload(403, "text/plain", "no access")
+
+
+@unittest.skipUnless(have_browser(), "Chromium is not installed")
+class BrowserToolsTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Members)
+        self.server.hits = []
+        self.server.blocking = False
+        self.server.tokens = {"first-secret", "renewed-secret"}
+        self.server.sign_in = "http://localhost:9/access?redirect=playbook"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+        self.session = self.root / "session.json"
+        self.sign_in("first-secret")
+
+    def sign_in(self, token):
+        self.session.write_text(json.dumps({"cookies": [{
+            "name": "token", "value": token, "domain": "127.0.0.1", "path": "/", "expires": -1,
+            "httpOnly": True, "secure": False, "sameSite": "Lax"}], "origins": []}), encoding="utf-8")
+
+    def run_cli(self, *arguments):
+        flags = ["--browser-executable", EXECUTABLE] if EXECUTABLE and arguments[0] in {
+            "capture", "record", "import", "verify"} else []
+        output = io.StringIO()
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), redirect_stdout(output), redirect_stderr(output):
+            code = cli.main([*map(str, arguments), *flags])
+        return code, output.getvalue()
+
+    def capture(self, name="bundle"):
+        bundle = self.root / name
+        code, output = self.run_cli("capture", self.base, "--out", bundle, "--engine", "browser",
+                                    "--session", self.session, "--delay", 0, "--timeout", 5)
+        self.assertEqual(code, 0, output)
+        return bundle
+
+    def pages(self, bundle):
+        return [json.loads(line) for line in (bundle / "pages.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_signed_out_site_explains_login(self):
+        code, output = self.run_cli("capture", self.base, "--out", self.root / "out", "--engine", "static", "--delay", 0)
+        self.assertEqual(code, 1)
+        self.assertIn("site-export login", output)
+        self.assertEqual({token for _, token in self.server.hits}, {""})
+
+    def login(self, person):
+        launch = BrowserType.launch
+        flags = ["--browser-executable", EXECUTABLE] if EXECUTABLE else []
+        with (patch.object(engines, "idle", person),
+              patch.object(BrowserType, "launch", lambda self, **options: launch(self, **{**options, "headless": True}))):
+            return self.run_cli("login", self.base, "--session", self.session, *flags)
+
+    def test_unfinished_login_saves_nothing(self):
+        other = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        other.hits = []
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        self.server.sign_in = f"http://127.0.0.1:{other.server_port}/lessons/intro"
+        self.session.unlink()
+        visits = iter([lambda page: page.wait_for_timeout(300), lambda page: page.close()])
+        code, output = self.login(lambda page: next(visits)(page))
+        self.assertEqual(code, 2)
+        self.assertIn("Nothing was saved", output)
+        self.assertFalse(self.session.exists())
+
+    def test_login_saves_a_session_that_capture_can_use(self):
+        self.server.sign_in = self.base + "/signin"
+
+        def person(page):
+            page.wait_for_timeout(100)
+            if page.locator("#reveal").count():
+                if page.evaluate("localStorage.length"):
+                    page.close()
+                else:
+                    page.evaluate("localStorage.setItem('theme', 'dark')")
+
+        self.session.unlink()
+        code, output = self.login(person)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("first-secret", output)
+        self.assertEqual(json.loads(self.session.read_text())["cookies"][0]["name"], "token")
+        self.server.sign_in = "http://localhost:9/access"
+        self.assertEqual(len(self.pages(self.capture())), 2)
+
+    def test_signed_in_capture_keeps_the_session_out_of_the_bundle(self):
+        bundle = self.capture()
+        self.assertEqual({urlsplit(page["url"]).path for page in self.pages(bundle)}, {"/", "/next"})
+        paths = [path for path, _ in self.server.hits]
+        self.assertNotIn("/logout", paths)
+        self.assertIn("/partner", paths)
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertTrue(report["signed_in"])
+        self.assertEqual(report["queued_at_stop"], 0, "an off-site sign-in link is not an expired session")
+        self.assertIn("renewed-secret", self.session.read_text())
+        with ZipFile(bundle / "site.har.zip") as archive:
+            contents = b"".join(archive.read(name) for name in archive.namelist())
+        for path in bundle.rglob("*"):
+            contents += path.read_bytes() if path.is_file() else b""
+        self.assertNotIn(b"first-secret", contents)
+        self.assertNotIn(b"renewed-secret", contents)
+
+    def test_expired_session_resumes_after_a_new_login(self):
+        self.server.tokens = {"second-secret"}
+        bundle = self.root / "expired"
+        code, output = self.run_cli("capture", self.base, "--out", bundle, "--engine", "browser",
+                                    "--session", self.session, "--delay", 0, "--timeout", 5)
+        self.assertEqual(code, 1)
+        self.assertIn("no longer accepts the saved session", output)
+        self.assertEqual(json.loads((bundle / "report.json").read_text())["queued_at_stop"], 1)
+        self.server.tokens.add("renewed-secret")
+        self.sign_in("second-secret")
+        code, output = self.run_cli("resume", bundle)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.pages(bundle)), 2)
+
+    def test_site_that_starts_refusing_is_left_alone(self):
+        self.server.blocking = True
+        bundle = self.capture()
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertEqual((report["pages_captured"], report["queued_at_stop"]), (1, 2))
+        self.assertNotIn("/partner", [path for path, _ in self.server.hits])
+
+    def test_recorded_clicks_replay(self):
+        steps = iter(["#reveal", "label", "#next", None])
+
+        def person(page):
+            page.wait_for_timeout(50)
+            if page.url.endswith("/next") or page.locator("#reveal").count():
+                step = next(steps)
+                page.click(step) if step else page.close()
+                if not page.is_closed():
+                    page.wait_for_timeout(400)
+
+        bundle = self.root / "recording"
+        options = engines.browser_options
+        with (patch.object(engines, "idle", person),
+              patch.object(engines, "browser_options", lambda executable, **_: options(executable))):
+            code, output = self.run_cli("record", self.base, "--out", bundle, "--session", self.session, "--timeout", 5)
+        self.assertEqual(code, 0, output)
+        first, second = self.pages(bundle)
+        self.assertEqual([state["name"] for state in first["states"]], ["Reveal answer", "Agree"])
+        self.assertEqual(urlsplit(second["url"]).path, "/next")
+        self.assertIn(" checked", (bundle / first["states"][1]["snapshot"]).read_text(encoding="utf-8"))
+        self.server.tokens = set()
+        code, output = self.run_cli("verify", bundle, "--timeout", 5)
+        verified = json.loads((bundle / "verification.json").read_text())["pages"]
+        self.assertEqual([state["status"] for state in verified[0]["states"]], ["passed", "passed"], output)
+        self.assertEqual(verified[0]["states"][0]["text_match"], 1)
+        self.assertEqual(verified[0]["resources"]["replay"]["bad"], 0)
+
+    def test_snapshot_keeps_live_page_state(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(**engines.browser_options(EXECUTABLE))
+            page = browser.new_page()
+            lesson = self.root / "lesson.html"
+            lesson.write_text(LESSON, encoding="utf-8")
+            page.goto(lesson.as_uri())
+            page.fill("#name", "Ada")
+            page.check("#agree")
+            saved = page_html(page)
+            self.assertEqual(page.input_value("#name"), "Ada")
+            self.assertEqual(page.locator("canvas").count(), 1, "the live page is untouched")
+            browser.close()
+        for expected in ("rgb(1, 2, 3)", 'value="Ada"', "checked", "Shadow note", 'src="data:image/png;base64,'):
+            self.assertIn(expected, saved)
+
+    def test_wacz_round_trip_and_tamper_check(self):
+        bundle = self.capture()
+        archive = self.root / "playbook.wacz"
+        self.assertEqual(self.run_cli("wacz", bundle, "--out", archive)[0], 0)
+        self.server.tokens = set()
+        hits = len(self.server.hits)
+        copy = self.root / "copy"
+        code, output = self.run_cli("import", archive, "--out", copy, "--timeout", 5)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.server.hits), hits, "import never contacts the site")
+        self.assertEqual({page["url"] for page in self.pages(copy)}, {page["url"] for page in self.pages(bundle)})
+        self.assertEqual(self.run_cli("verify", copy, "--archive-only")[0], 0)
+        broken = self.root / "broken.wacz"
+        with ZipFile(archive) as source, ZipFile(broken, "w") as target:
+            for name in source.namelist():
+                target.writestr(name, source.read(name) + (b" " if name == "pages/pages.jsonl" else b""))
+        code, output = self.run_cli("import", broken, "--out", self.root / "no")
+        self.assertEqual(code, 2)
+        self.assertIn("integrity", output)
+
+    def test_html_export_opens_without_a_server(self):
+        bundle = self.capture()
+        mirror = self.root / "mirror"
+        self.assertEqual(self.run_cli("html", bundle, "--out", mirror)[0], 0)
+        code, output = self.run_cli("check-links", mirror)
+        links = json.loads(output)
+        self.assertEqual(links["broken"], [])
+        self.assertEqual({urlsplit(row["link"]).path for row in links["unrewritten"]}, {"/logout", "/partner"})
+        self.assertEqual(code, 1)
+        (mirror / "index.html").write_text('<a href="gone.html">x</a>', encoding="utf-8")
+        self.assertEqual(json.loads(self.run_cli("check-links", mirror)[1])["broken"],
+                         [{"file": "index.html", "link": "gone.html"}])
+        single = self.root / "single"
+        self.assertEqual(self.run_cli("html", bundle, "--out", single, "--single-file")[0], 0)
+        self.assertFalse((single / "assets").exists())
+        self.server.shutdown()
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(**engines.browser_options(EXECUTABLE))
+            for folder in (mirror, single):
+                page = browser.new_page()
+                page.goto((folder / "page-0001.html").as_uri())
+                self.assertEqual(page.evaluate("getComputedStyle(document.querySelector('h1')).color"), "rgb(1, 2, 3)")
+                self.assertTrue(page.evaluate("document.querySelector('img').naturalWidth"))
+                self.assertIn("url(", page.evaluate("getComputedStyle(document.querySelector('main')).backgroundImage"))
+                page.click("#next")
+                self.assertEqual(page.inner_text("h1"), "Next lesson")
+            browser.close()
+
+
+class LessonTextTest(unittest.TestCase):
+    def convert(self, body):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "lesson.html"
+            source.write_text(f"<html><body><main>{body}</main></body></html>", encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                export(source, Path(temporary) / "out", CONTENT_XPATH, {"lesson.html": "https://example.org/a/lesson"})
+            return next((Path(temporary) / "out" / "pages").iterdir()).read_text(encoding="utf-8")
+
+    def test_page_furniture_is_removed(self):
+        text = self.convert(
+            '<h1>Setup<a class="headerlink" href="#setup" title="Permalink">#</a></h1>'
+            '<div class="wrap"><div><p>Read <span class="x">this</span> first.</p></div></div>'
+            '<span aria-hidden="true">decoration</span><button>Copy</button>'
+            '<img src="data:image/png;base64,AAAA" alt="inline">')
+        self.assertIn("# Setup\n", text)
+        self.assertIn("Read this first.", text)
+        for noise in ("<div", "<span", "decoration", "Copy", "base64", "[#]"):
+            self.assertNotIn(noise, text)
+
+    def test_code_and_tables_survive(self):
+        text = self.convert(
+            '<h1>Code</h1><div class="highlight"><pre><code class="language-python hljs"><span class="line">'
+            '<span class="k">if</span> x:</span>\n<span class="line">    go()</span></code></pre></div>'
+            '<pre class="prism-code language-js"><code><div class="token-line">one<br></div>'
+            '<div class="token-line"><span></span><br></div><div class="token-line">two<br></div></code></pre>'
+            '<p><svg><path/></svg>Note <svg><text>Client</text><text>Server</text></svg></p>'
+            '<table><thead><tr><th>Name</th><th>Use</th></tr></thead><tbody><tr><td><p>a</p></td><td>b</td></tr></tbody></table>'
+            '<p><a href="../other">Other</a></p>')
+        self.assertIn("``` python\nif x:\n    go()\n```", text)
+        self.assertIn("``` js\none\n\ntwo\n```", text)
+        self.assertRegex(text, r"Note\s+Client Server")
+        self.assertNotIn("svg", text)
+        self.assertRegex(text, r"\|\s*Name\s*\|\s*Use\s*\|")
+        self.assertIn("(https://example.org/other)", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,7 +12,11 @@ from playwright.sync_api import Error as BrowserError
 from . import __version__
 from .context import build_context
 from .crawl import capture, resume
+from .engines import login
+from .html_export import check_links, write_html
+from .policy import crawl_url
 from .replay import replay, verify
+from .wacz import import_wacz, write_wacz
 
 
 def positive_int(value):
@@ -48,32 +52,72 @@ def path_prefix(value):
     return value
 
 
+def add_scope(command, *, time_limit):
+    """Add the options that decide which requests a live capture may make."""
+    command.add_argument("url")
+    command.add_argument("--out", type=Path, help="new output directory, defaults to site-export-HOST")
+    command.add_argument("--session", type=Path, help="signed-in session file from the login command")
+    command.add_argument("--page-origin", action="append", default=[], help="additional permitted page origin")
+    command.add_argument("--asset-origin", action="append", default=[], help="permitted CDN or API origin")
+    command.add_argument("--path-prefix", type=path_prefix, default="/", help="limit pages to a subtree")
+    command.add_argument("--content-xpath", help="main-content XPath override for the Markdown export")
+    command.add_argument("--contact", default="", type=source_contact, help="contact address in User-Agent")
+    command.add_argument("--max-requests", type=positive_int, default=2500)
+    command.add_argument("--max-size-mb", type=positive_int, default=512)
+    command.add_argument("--max-resource-mb", type=positive_int, default=24)
+    command.add_argument("--time-limit", type=positive_int, default=time_limit, help="network time budget in seconds")
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog="site-export", description="Capture a website for offline replay and agent reference.")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
 
     download = commands.add_parser("capture", help="capture a URL and linked pages")
-    download.add_argument("url")
-    download.add_argument("--out", type=Path, help="new output directory, defaults to site-export-HOST")
+    add_scope(download, time_limit=1200)
     download.add_argument("--engine", choices=("auto", "browser", "static"), default="auto",
                           help="browser, static HTTP, or browser with a reported static fallback")
     download.add_argument("--seed", action="append", default=[], help="additional page URL or path")
-    download.add_argument("--page-origin", action="append", default=[], help="additional permitted page origin")
-    download.add_argument("--asset-origin", action="append", default=[], help="permitted CDN or API origin")
-    download.add_argument("--path-prefix", type=path_prefix, default="/", help="limit page traversal to a subtree")
     download.add_argument("--no-sitemap", action="store_true", help="discover URLs from links and supplied seeds")
     download.add_argument("--scenario", type=Path, help="JSON file of ordered interaction selectors")
-    download.add_argument("--content-xpath", help="main-content XPath override for the Markdown export")
-    download.add_argument("--contact", default="", type=source_contact, help="contact address in User-Agent")
     download.add_argument("--delay", type=nonnegative_float, default=0.25,
                           help="minimum seconds between requests to one origin")
     download.add_argument("--max-pages", type=positive_int, default=50)
-    download.add_argument("--max-requests", type=positive_int, default=2500)
-    download.add_argument("--max-size-mb", type=positive_int, default=512)
-    download.add_argument("--max-resource-mb", type=positive_int, default=24)
-    download.add_argument("--time-limit", type=positive_int, default=1200, help="network time budget in seconds")
     download.add_argument("--scroll-steps", type=nonnegative_int, default=10, help="lazy-loading scroll steps per page")
+
+    sign_in = commands.add_parser("login", help="sign in by hand and save the session for capture")
+    sign_in.add_argument("url")
+    sign_in.add_argument("--session", type=Path, required=True, help="file for the saved session, kept private")
+
+    recorder = commands.add_parser("record", help="browse by hand and save each page and click")
+    add_scope(recorder, time_limit=4 * 3600)
+    recorder.set_defaults(engine="browser", seed=[], scenario=None, no_sitemap=True, delay=0,
+                          max_pages=50, scroll_steps=0)
+
+    importer = commands.add_parser("import", help="turn a WACZ web archive into a bundle")
+    importer.add_argument("wacz", type=Path)
+    importer.add_argument("--out", type=Path, required=True, help="new output directory")
+    importer.add_argument("--engine", choices=("auto", "browser", "static"), default="auto")
+    importer.add_argument("--content-xpath", help="main-content XPath override for the Markdown export")
+    importer.add_argument("--max-size-mb", type=positive_int, default=512)
+    importer.add_argument("--max-resource-mb", type=positive_int, default=24)
+    importer.add_argument("--time-limit", type=positive_int, default=1200, help="rendering time budget in seconds")
+    importer.add_argument("--scroll-steps", type=nonnegative_int, default=10)
+
+    package = commands.add_parser("wacz", help="save a bundle as WACZ for ReplayWeb.page or Browsertrix")
+    package.add_argument("bundle", type=Path)
+    package.add_argument("--out", type=Path, required=True, help="new .wacz file")
+
+    mirror = commands.add_parser("html", help="save a bundle as plain HTML files that open without a server")
+    mirror.add_argument("bundle", type=Path)
+    mirror.add_argument("--out", type=Path, required=True, help="new output directory")
+    mirror.add_argument("--single-file", action="store_true", help="embed each page's resources in its HTML file")
+    mirror.add_argument("--state", help="export one page or interaction state ID from pages.jsonl")
+
+    links = commands.add_parser("check-links", help="find broken or leftover links in an HTML export")
+    links.add_argument("folder", type=Path)
+    links.add_argument("--site", action="append", default=[],
+                       help="original site URL, if the pages have no canonical link")
 
     continuation = commands.add_parser("resume", help="continue a checkpointed capture")
     continuation.add_argument("bundle", type=Path)
@@ -81,6 +125,7 @@ def parse_args(argv):
     continuation.add_argument("--max-requests", type=positive_int, help="HTTP requests for this run")
     continuation.add_argument("--max-size-mb", type=positive_int, help="total archived response-body budget")
     continuation.add_argument("--time-limit", type=positive_int, help="network time budget for this run")
+    continuation.add_argument("--session", type=Path, help="signed-in session file from the login command")
 
     viewer = commands.add_parser("replay", help="open a captured page in an offline Chromium session")
     viewer.add_argument("bundle", type=Path)
@@ -99,8 +144,10 @@ def parse_args(argv):
     check.add_argument("--archive-only", action="store_true", help="check archive bytes without Chromium")
     check.add_argument("--max-pages", type=positive_int, default=50)
 
-    for command in (download, viewer, check):
-        command.add_argument("--browser-executable", help="path to an installed Chromium executable")
+    for command in (download, recorder, importer, sign_in, viewer, check):
+        command.add_argument("--browser-executable",
+                             help="Chromium path, or 'cloakbrowser'. Defaults to SITE_EXPORT_BROWSER")
+    for command in (download, recorder, importer, viewer, check):
         command.add_argument("--timeout", type=positive_int, default=35, help="request or action timeout in seconds")
     return parser.parse_args(argv)
 
@@ -108,8 +155,21 @@ def parse_args(argv):
 def main(argv=None):
     args = parse_args(argv)
     try:
-        if args.command in {"capture", "resume"}:
-            return capture(args) if args.command == "capture" else resume(args)
+        if args.command in {"capture", "record"}:
+            return capture(args)
+        if args.command == "resume":
+            return resume(args)
+        if args.command == "login":
+            login(crawl_url(args.url), args.session.expanduser().resolve(), args.browser_executable)
+            return 0
+        if args.command == "import":
+            return import_wacz(args)
+        if args.command == "wacz":
+            return write_wacz(args.bundle.resolve(), args.out)
+        if args.command == "html":
+            return write_html(args.bundle.resolve(), args.out.resolve(), args.single_file, args.state)
+        if args.command == "check-links":
+            return check_links(args.folder.resolve(strict=True), args.site)
         if args.command == "replay":
             replay(args.bundle.resolve(), args.url, args.browser_executable, args.timeout, args.state)
             return 0

@@ -87,7 +87,7 @@ class Archive:
             file.writestr("site.har", json.dumps(contents, ensure_ascii=False))
         temporary.replace(self.path)
 
-    def add(self, method, url, request_headers, status, response_headers, body, elapsed):
+    def add(self, method, url, request_headers, status, response_headers, body, elapsed, started=None):
         content = {"size": len(body), "mimeType": response_headers.get("content-type", "")}
         resource = ""
         if body:
@@ -100,7 +100,7 @@ class Archive:
         except ValueError:
             status_text = ""
         entry = {
-            "startedDateTime": datetime.now(timezone.utc).isoformat(),
+            "startedDateTime": started or datetime.now(timezone.utc).isoformat(),
             "time": round(elapsed * 1000, 2),
             "request": {
                 "method": method, "url": url, "httpVersion": "HTTP/1.1",

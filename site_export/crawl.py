@@ -3,6 +3,7 @@
 import gzip
 import io
 import json
+import re
 import shutil
 import sys
 import time
@@ -13,6 +14,7 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 from lxml import etree
 from playwright.sync_api import Error as BrowserError
@@ -26,6 +28,7 @@ from .tutorial_to_context import CONTENT_XPATH, export
 
 SITEMAP_LIMIT = 16
 SITEMAP_SIZE = 5 * 1024 * 1024
+SIGN_OUT = re.compile(r"/(?:log|sign)[-_]?(?:out|off)/?$", re.I)
 
 
 def read_sitemaps(network, page_origins, entry_limit):
@@ -167,6 +170,8 @@ def save_snapshot(snapshot, requested_url, root, page_id):
         "status": snapshot.status, "snapshot": "snapshots/" + filename,
         "links": list(dict.fromkeys(snapshot.links)), "states": saved_states,
     }
+    if snapshot.resources:
+        record["resources"] = snapshot.resources
     screenshot = Path("screenshots") / (page_id + ".png")
     if (root / screenshot).is_file():
         record["screenshot"] = screenshot.as_posix()
@@ -175,6 +180,10 @@ def save_snapshot(snapshot, requested_url, root, page_id):
 
 def capture(args):
     seed = crawl_url(args.url)
+    if args.session:
+        if args.engine == "static":
+            raise ValueError("--session needs the browser engine")
+        args.session = args.session.expanduser().resolve(strict=True)
     actions = load_actions(args.scenario, seed)
     root = (args.out or Path("site-export-" + seed.split("/")[2].replace(":", "-"))).resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -194,10 +203,10 @@ def resume(args):
         options = archive.get("options")
         if not options:
             raise ValueError("the bundle has no saved capture options")
-        for key in ("max_pages", "max_requests", "max_size_mb", "time_limit"):
+        for key in ("max_pages", "max_requests", "max_size_mb", "time_limit", "session"):
             value = getattr(args, key)
             if value is not None:
-                options[key] = value
+                options[key] = str(value.expanduser().resolve(strict=True)) if key == "session" else value
         actions = {url: [Action(**step) for step in steps]
                    for url, steps in archive.get("actions", {}).items()}
         return run_capture(Namespace(**options), root, archive, actions)
@@ -223,12 +232,16 @@ def export_context(root, source_map, xpath):
 
 def run_capture(args, root, archive, actions):
     seed = crawl_url(args.url)
+    # Bundles from version 0.3 have no session or offline option.
+    session = getattr(args, "session", None)
+    offline = getattr(args, "offline", False)
     page_origins = {origin(seed), *(origin(crawl_url(value)) for value in args.page_origin)}
     asset_origins = page_origins | {origin(crawl_url(value)) for value in args.asset_origin}
     prefix = args.path_prefix.rstrip("/") or "/"
     if not path_matches(prefix, seed):
         raise ValueError("the starting URL falls outside --path-prefix")
     checkpoint = archive.get("crawl", {})
+    recording = args.command == "record" and not checkpoint
     pages = checkpoint.get("pages", [])
     attempted = checkpoint.get("attempted", [])
     processed = set(checkpoint.get("processed", ()))
@@ -254,7 +267,8 @@ def run_capture(args, root, archive, actions):
     progress_path = root / "progress.json"
 
     with ExitStack() as stack:
-        network = stack.enter_context(Network(archive, asset_origins, limits, args.contact))
+        network = stack.enter_context(Network(archive, asset_origins, limits, args.contact,
+                                              home=seed, offline=offline))
 
         def current_progress(phase, stop_reason=None):
             pending = (set(queue) | set(blocked)) - processed
@@ -282,11 +296,12 @@ def run_capture(args, root, archive, actions):
         if has_work and args.engine != "static" and saved_engine != "static":
             try:
                 engine = stack.enter_context(BrowserEngine(
-                    network, page_origins, prefix, args.browser_executable, args.scroll_steps
+                    network, page_origins, prefix, args.browser_executable, args.scroll_steps,
+                    session=session, headless=not recording,
                 ))
             except BrowserError as error:
                 fallback = str(error).splitlines()[0]
-                if args.engine == "browser" or saved_engine == "browser":
+                if args.engine == "browser" or saved_engine == "browser" or session:
                     raise ValueError(f"Chromium could not start. {fallback}") from error
                 archive.set("browser_fallback", fallback)
                 print(f"Chromium could not start. Continuing with static capture. {fallback}")
@@ -303,11 +318,19 @@ def run_capture(args, root, archive, actions):
             if (url in discovered or origin(url) not in page_origins
                 or not path_matches(prefix, url) or media_url(url)):
                 return
+            if session and SIGN_OUT.search(urlsplit(url).path):
+                network.gap(url, "sign_out_link_skipped", kind="crawl")
+                return
             if len(discovered) >= max(2000, args.max_pages * 10):
                 network.gap("", "page_discovery_limit", kind="crawl")
                 return
             discovered.add(url)
             queue.append(url)
+
+        def next_page_id():
+            sequence = archive.get("sequence", 0) + 1
+            archive.set("sequence", sequence)
+            return f"page-{sequence:04}"
 
         def save_checkpoint():
             nonlocal run_gaps_saved, gaps_truncated
@@ -338,7 +361,7 @@ def run_capture(args, root, archive, actions):
             denied_origins.update(network.denied_origins)
             return bool(network.deferred != before or network.budget_reason or network.denied_origins)
 
-        if not checkpoint:
+        if not checkpoint and not recording:
             add(seed)
             for value in args.seed:
                 add(crawl_url(value, seed))
@@ -351,6 +374,14 @@ def run_capture(args, root, archive, actions):
         session_attempts = 0
         tried_sitemap = False
         try:
+            if recording:
+                print("Work through the pages, then close the browser window to save the recording.", flush=True)
+                for page_id, snapshot in engine.record(seed, screenshots, next_page_id):
+                    pages.append(save_snapshot(snapshot, snapshot.url, root, page_id))
+                    attempted.append(snapshot.url)
+                    processed.add(snapshot.url)
+                    save_checkpoint()
+                    print(f"Saved {snapshot.url} with {len(snapshot.states)} steps", flush=True)
             if checkpoint and sitemap_pending and not queue:
                 sitemap_pending = discover_sitemaps()
                 tried_sitemap = True
@@ -367,9 +398,7 @@ def run_capture(args, root, archive, actions):
                 network.denied_origins.clear()
                 attempted.append(current)
                 session_attempts += 1
-                sequence = archive.get("sequence", 0) + 1
-                archive.set("sequence", sequence)
-                page_id = f"page-{sequence:04}"
+                page_id = next_page_id()
                 started = time.monotonic()
                 snapshot = engine.capture(current, actions.get(current, ()), screenshots, page_id)
                 if (network.deferred != before or network.budget_reason
@@ -379,7 +408,7 @@ def run_capture(args, root, archive, actions):
                 elif snapshot:
                     pages.append(save_snapshot(snapshot, current, root, page_id))
                     processed.update((current, snapshot.url))
-                    for link in snapshot.links:
+                    for link in () if offline else snapshot.links:
                         add(link)
                     progress.samples.append(time.monotonic() - started)
                     print(f"Saved {snapshot.url}", flush=True)
@@ -468,7 +497,8 @@ def run_capture(args, root, archive, actions):
     final_progress["capture_status"] = status
     report = {
         "status": status, "start_url": seed, "engine": engine_name, "engine_requested": args.engine,
-        "browser_fallback": fallback or None, "user_agent": network.user_agent, "scroll_steps": args.scroll_steps,
+        "browser_fallback": fallback or None, "signed_in": bool(session),
+        "user_agent": network.user_agent, "scroll_steps": args.scroll_steps,
         "pages_captured": len(pages), "pages_attempted": len(attempted), "queued_at_stop": unresolved,
         "request_count": network.requests, "request_count_this_run": network.requests,
         "responses_archived": count,
@@ -496,8 +526,16 @@ def run_capture(args, root, archive, actions):
     if report["agent_context_created"]:
         index += "- [Agent reading index](agent/INDEX.md)\n"
     index += "\nOpen the playable archive with `site-export replay BUNDLE`.\n"
+    if session:
+        index += "\nThis capture used a signed-in account. It may hold private content, so check it before sharing.\n"
     (root / "START_HERE.md").write_text(index, encoding="utf-8")
     write_progress(progress_path, final_progress)
     print(progress_message(final_progress), flush=True)
     print(f"{status}: {len(pages)} pages, {count} archived responses. {root}")
+    if network.session_expired:
+        print(f"The site no longer accepts the saved session. Run `site-export login {seed} --session {session}`, "
+              f"then `site-export resume {root}`.", file=sys.stderr)
+    elif network.sign_in_url and not session:
+        print(f"The site redirected to a sign-in page. If you have an account, run "
+              f"`site-export login {seed} --session FILE` and capture with `--session FILE`.", file=sys.stderr)
     return 0 if pages else 1
