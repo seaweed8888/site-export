@@ -48,4 +48,4 @@ The export keeps matching sections and code blocks intact and links them to sour
 ## Documentation
 
 - [Usage guide](docs/usage.md) covers scope, browser scenarios, resuming, verification, and bundle files.
-- [Contributing](CONTRIBUTING.md) explains local testing and the GitHub Actions checks.
+- [Contributing](CONTRIBUTING.md) explains local testing.

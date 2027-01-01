@@ -14,7 +14,7 @@ On Linux, use `python -m playwright install --with-deps chromium` if the browser
 
 The suite runs against a local HTTP fixture. It covers crawl scope, archived assets, interruption recovery, cooldown persistence, and Markdown export. The browser test closes the origin before replay and checks the outcome of recorded actions. It also removes a required API response and checks that verification flags the affected step.
 
-[GitHub Actions](.github/workflows/acceptance.yml) runs the suite on Windows, macOS, and Linux. It sets `SITE_EXPORT_REQUIRE_BROWSER=1` so the browser check must run. For a local browser release check, set the same environment variable before running the suite.
+The browser tests skip themselves when Chromium is missing. Before a release, set `SITE_EXPORT_REQUIRE_BROWSER=1` so they must run.
 
 ## Pull requests
 
