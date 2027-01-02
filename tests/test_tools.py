@@ -40,6 +40,23 @@ document.querySelector('#reveal').onclick = () => { document.querySelector('#ans
 </script></body></html>"""
 
 
+# One section is open at a time, and a closed section has no text in the page.
+SECTIONS = """<!doctype html><title>Steps</title><main><h1>Steps</h1>
+<h3><button aria-expanded="false" aria-controls="one">Step one</button></h3><div id="one" hidden></div>
+<h3><button aria-expanded="false" aria-controls="two">Step two</button></h3>
+<button>Copy</button></main><nav><button aria-expanded="false" aria-controls="menu">Menu</button></nav><script>
+const text = {one: 'First answer', two: 'Second <a href="/next">answer</a>', menu: 'Menu text'};
+const buttons = [...document.querySelectorAll('[aria-expanded]')];
+buttons.forEach(button => button.onclick = () => buttons.forEach(other => {
+  const id = other.getAttribute('aria-controls'), open = other === button && other.ariaExpanded !== 'true';
+  other.ariaExpanded = open;
+  let region = document.getElementById(id);
+  if (id !== 'one') region?.remove();
+  if (id !== 'one' && open) { region = document.createElement('div'); region.id = id; other.parentElement.after(region); }
+  if (region) { region.hidden = !open; region.innerHTML = open ? text[id] : ''; }
+}));</script>"""
+
+
 def sign_in_by_hand(page):
     """Do what a person does on the sign-in pages below. Return False on any other page."""
     page.wait_for_timeout(20)
@@ -112,7 +129,9 @@ class Members(Fixture):
             return self.send_payload(200, "text/html", form)
         if path == "/moved":
             return self.send_payload(302, "text/html", "", Location="/next")
-        if signed_in or self.server.form == "public":
+        if self.server.form == "sections" and path == "/":
+            return self.send_payload(200, "text/html", SECTIONS)
+        if signed_in or self.server.form in {"public", "sections"}:
             link = "/login" if path == "/" else "/"
             return self.send_payload(200, "text/html", f'<h1>Lesson {path}</h1><a href="{link}">x</a><a href="/moved">y</a>')
         if self.server.form == "script elsewhere":
@@ -300,6 +319,22 @@ class BrowserToolsTest(unittest.TestCase):
         code, output = self.one_command("public", None)
         self.assertEqual(code, 2)
         self.assertIn("already exists", output)
+
+    def test_collapsed_sections_are_saved(self):
+        self.server.form = "sections"
+        code, output = self.one_command("sections", None)
+        self.assertEqual(code, 0, output)
+        bundle = self.root / "sections"
+        page = self.pages(bundle)[0]
+        self.assertEqual(page["sections"], 2)
+        self.assertEqual({urlsplit(item["url"]).path for item in self.pages(bundle)}, {"/", "/next"})
+        text = next((bundle / "agent").rglob("page-0001*.md")).read_text(encoding="utf-8")
+        self.assertRegex(text, r"(?s)### Step one\s+First answer\s+### Step two\s+Second \[answer\]")
+        self.assertNotIn("Menu text", text)
+        self.assertNotIn("Copy", text)
+        self.assertEqual(self.run_cli("verify", bundle)[0], 0)
+        result = json.loads((bundle / "verification.json").read_text(encoding="utf-8"))["pages"][0]
+        self.assertEqual((result["status"], result["text_match"], result["screenshot_match"]), ("passed", 1.0, 1.0))
 
     def test_missing_chromium_is_downloaded_once(self):
         started = Mock(side_effect=[BrowserError("Executable doesn't exist at chrome"), "browser"])

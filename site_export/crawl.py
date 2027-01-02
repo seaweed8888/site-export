@@ -172,6 +172,8 @@ def save_snapshot(snapshot, requested_url, root, page_id):
     }
     if snapshot.resources:
         record["resources"] = snapshot.resources
+    if snapshot.sections:
+        record["sections"] = snapshot.sections
     screenshot = Path("screenshots") / (page_id + ".png")
     if (root / screenshot).is_file():
         record["screenshot"] = screenshot.as_posix()

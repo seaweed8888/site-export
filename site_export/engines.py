@@ -39,12 +39,22 @@ BROWSER_NETWORK_ARGS = [
 ]
 # page.content() misses live state: typed values, canvases, shadow roots, and CSS-in-JS rules.
 PAGE_HTML = r"""() => {
+  const sections = new Map();
+  for (const {button, id, content} of window.siteExportSections || []) {
+    const region = document.getElementById(id);
+    sections.set(region || button.closest('h1, h2, h3, h4, h5, h6, [role=heading]') || button, {region, content});
+  }
   const copyState = (live, copy) => {
     const twins = copy.querySelectorAll('*');
     const changes = [];
     live.querySelectorAll('*').forEach((element, index) => {
       const twin = twins[index];
       const name = element.localName;
+      const section = sections.get(element);
+      if (section) {
+        const content = section.content.cloneNode(true);
+        changes.push(() => section.region ? twin.replaceWith(content) : twin.after(content));
+      }
       if (name === 'input' && /^(checkbox|radio)$/.test(element.type)) {
         twin.toggleAttribute('checked', element.checked);
       } else if (name === 'input' && !/^(password|file|hidden)$/.test(element.type)) {
@@ -81,6 +91,38 @@ PAGE_HTML = r"""() => {
     copy.querySelector('head').append(style);
   }
   return (document.doctype ? '<!DOCTYPE html>\n' : '') + copy.outerHTML;
+}"""
+# Many sites add the text of an accordion section to the page only while it is open, and some keep one
+# section open at a time. Open each in turn, keep a copy for PAGE_HTML, then restore the page.
+# shortcut: sections nested inside another section stay closed. Recurse here if a site needs them.
+OPEN_SECTIONS = r"""async () => {
+  const wait = time => new Promise(next => setTimeout(next, time));
+  const isOpen = button => button.getAttribute('aria-expanded') === 'true';
+  const address = location.href;
+  const buttons = [...document.querySelectorAll('button[aria-expanded]:not([aria-haspopup])')].filter(button =>
+    !button.closest('nav, header, footer, aside, form, dialog, [role=navigation], [role=search], [role=dialog]')
+  ).slice(0, 200);
+  const before = buttons.map(isOpen);
+  const sections = window.siteExportSections = [];
+  for (const [index, button] of buttons.entries()) {
+    if (before[index]) continue;
+    if (!isOpen(button)) button.click();
+    let region = null;
+    for (let tries = 0; tries < 20 && !region?.textContent.trim(); tries++) {
+      await wait(50);
+      region = document.getElementById(button.getAttribute('aria-controls'));
+      if (tries > 3 && !region) break;
+    }
+    if (region && isOpen(button)) sections.push({button, id: region.id, content: region.cloneNode(true)});
+  }
+  for (const [index, button] of buttons.entries()) {
+    if (button.isConnected && isOpen(button) !== before[index]) {
+      button.click();
+      await wait(50);
+    }
+  }
+  if (location.href !== address) history.replaceState(history.state, '', address);
+  return sections.length;
 }"""
 # Queue each click a person makes, with a selector that finds the same element on replay.
 # The recorder polls this queue because CloakBrowser does not deliver Playwright binding calls.
@@ -132,6 +174,7 @@ class Snapshot:
     states: list[dict] = field(default_factory=list)
     status: int = 200
     resources: dict | None = None
+    sections: int = 0
 
 
 def looks_like_gate(title, password_input):
@@ -318,6 +361,14 @@ def settle(page: Page, *, scroll: int = 0):
     if scroll:
         page.evaluate("window.scrollTo(0, 0)")
     page.wait_for_timeout(350)
+
+
+def open_sections(page: Page):
+    """Copy the text of collapsed sections, so that page_html includes it. Return how many there were."""
+    count = page.evaluate(OPEN_SECTIONS)
+    if count:
+        settle(page)
+    return count
 
 
 def page_html(page: Page):
@@ -572,8 +623,17 @@ class BrowserEngine:
             if looks_like_gate(title, password):
                 self.network.gate(url, page.url, title, password)
                 return None
+            try:
+                sections = open_sections(page)
+            except BrowserError as error:
+                # A control left the page. Load it again and keep the sections closed.
+                self.network.gap(final_navigation, "sections_not_opened", str(error).splitlines()[0], kind="page")
+                page.goto(final_navigation, wait_until="domcontentloaded")
+                settle(page, scroll=self.scroll_steps)
+                sections = 0
             snapshot = self._snapshot(page, title, screenshot_dir, page_id, target.status)
             snapshot.resources = dict(resources)
+            snapshot.sections = sections
             previous_failed = False
             for number, action in enumerate(actions, 1):
                 state_id = f"{page_id}-{number:02}"
@@ -707,7 +767,8 @@ class BrowserEngine:
                 continue
             try:
                 values = frame.locator("a[href], area[href]").evaluate_all(
-                    "(elements) => elements.map(element => element.href)"
+                    "(elements) => [...elements, ...(window.siteExportSections || []).flatMap("
+                    "section => [...section.content.querySelectorAll('a[href]')])].map(element => element.href)"
                 )
             except BrowserError:
                 continue

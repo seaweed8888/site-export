@@ -13,7 +13,7 @@ from playwright.sync_api import sync_playwright
 
 from .crawl import read_jsonl, write_json
 from .engines import (
-    Action, browser_context, browser_options, idle, launch, page_html, parse_html, perform_action, settle,
+    Action, browser_context, browser_options, idle, launch, open_sections, page_html, parse_html, perform_action, settle,
 )
 from .live_view import LiveView
 from .policy import crawl_url
@@ -200,6 +200,8 @@ def check_page(context, root, record, scroll_steps, timeout=35, known_gaps=froze
             if not response or not response.ok:
                 raise ValueError("offline navigation did not return a successful HTTP response")
             settle(page, scroll=scroll_steps)
+            if record.get("sections"):
+                open_sections(page)
             compare_screenshot(page, root, record, result)
             compare_text(page, root, record, result)
             result["resources"] = {"replay": dict(replayed)}

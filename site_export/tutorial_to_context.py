@@ -130,11 +130,17 @@ def clean_lesson(main):
         template.drop_tag()
     for element in main.xpath(
         ".//script | .//style | .//nav | .//footer | .//form | "
-        ".//noscript | .//template | .//button | .//*[@hidden] | .//*[@role='navigation'] | "
+        ".//noscript | .//template | .//button[not(@aria-expanded) or @aria-haspopup] | .//*[@hidden] | .//*[@role='navigation'] | "
         ".//*[@role='search'] | .//*[@role='dialog'] | .//dialog | "
         ".//*[@aria-hidden='true'][self::span or self::svg or self::i or self::a]"
     ):
         element.drop_tree()
+    for button in main.xpath(".//button"):
+        # What is left opens a section, so its label is the section's title.
+        if button.xpath("ancestor::*[self::h1 or self::h2 or self::h3 or self::h4 or self::h5 or self::h6]"):
+            button.drop_tag()
+        else:
+            button.tag = "p"
     for drawing in main.xpath(".//svg"):
         # Keep a diagram's labels. An icon has none.
         labels = flat_text(" ".join(item.text_content() for item in drawing.xpath(".//text | .//foreignobject")))
