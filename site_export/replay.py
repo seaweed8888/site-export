@@ -12,7 +12,9 @@ from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import sync_playwright
 
 from .crawl import read_jsonl, write_json
-from .engines import Action, browser_context, browser_options, page_html, parse_html, perform_action, settle
+from .engines import (
+    Action, browser_context, browser_options, launch, page_html, parse_html, perform_action, settle,
+)
 from .policy import crawl_url
 
 SCREENSHOT_REVIEW = 0.98
@@ -122,7 +124,7 @@ def replay(root, url, executable, timeout, state_id=None):
         return
     url = record["url"]
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(**browser_options(executable, headless=False, offline=True))
+        browser = launch(playwright, **browser_options(executable, headless=False, offline=True))
         try:
             context = offline_context(browser, root, report, timeout)
             page = context.new_page()
@@ -247,7 +249,7 @@ def verify(root, executable, timeout, archive_only, max_pages):
     html_pages = [page for page in pages if page["snapshot"].endswith(".html")]
     if html_pages:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(**browser_options(executable, offline=True))
+            browser = launch(playwright, **browser_options(executable, offline=True))
             try:
                 context = offline_context(browser, root, report, timeout)
                 for page in html_pages[:max_pages]:

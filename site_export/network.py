@@ -29,7 +29,7 @@ REMOVED_HEADERS = {
 }
 ACCESS_STATUS = {401, 403, 429, 451}
 TEMPORARY_STATUS = {429, 502, 503, 504}
-SIGN_IN = re.compile(r"(?<![a-z])(?:log|sign)[-_]?in\b|/(?:auth|oauth2?|sso|saml|access)\b", re.I)
+SIGN_IN = re.compile(r"(?<![a-z])(?:log|sign)[-_]?in\b|/(?:auth|authorize|oauth2?|sso|saml2?|access)\b", re.I)
 
 
 def retry_deadline(value, now, failures):
@@ -73,10 +73,10 @@ class Network:
     def __init__(self, archive: Archive, allowed_origins: set[str], limits: Limits, contact: str,
                  *, home="", offline=False):
         self.archive = archive
-        self.home = home
+        self.home = normalize_url(home) if home else ""
         self.offline = offline
         self.session = None  # the signed-in BrowserContext, set by BrowserEngine
-        self.session_expired = False
+        self.sign_in_needed = False
         self.sign_in_url = ""
         self.allowed_origins = allowed_origins
         self.limits = limits
@@ -179,23 +179,48 @@ class Network:
             except BrowserError:
                 continue  # Chromium rejected the cookie, as it would on a normal visit.
 
-    def _check_session(self, site, target=""):
-        """After a refusal or redirect, tell a rejected session from one closed page.
+    def check_sign_in(self, url, target=""):
+        """After a refusal or sign-in page at `url`, tell one closed page from a site that needs a sign-in.
 
-        If the start page is refused too, pause the origin and keep its pages queued for resume.
+        If the start page is closed too, pause the origin and keep its pages queued for resume.
         """
-        if target and not SIGN_IN.search(target):
+        if self.offline or self.sign_in_needed or (target and not SIGN_IN.search(target)):
             return
+        known_open = self.sign_in_url and not self.session
         self.sign_in_url = target or self.home
-        if not self.session or self.session_expired:
+        if normalize_url(url) != self.home and (known_open or self._start_page_open()):
             return
-        self._begin(origin(self.home))
-        with closing(self._stream("GET", self.home, {"accept": "text/html"})) as response:
-            self.session_expired = (response.status_code in {401, 403}
-                                    or bool(SIGN_IN.search(response.headers.get("location", ""))))
-        if self.session_expired:
-            self._hold(site, "the site no longer accepts the saved session", time.time(), 0)
-            self.deferred += 1
+        self.sign_in_needed = True
+        self._hold(origin(url), "the site no longer accepts the saved session" if self.session
+                   else "the site asks for a sign-in", time.time(), 0)
+        self.deferred += 1
+
+    def _start_page_open(self):
+        url = self.home
+        try:
+            for _ in range(5):
+                self._begin(origin(url))
+                with closing(self._stream("GET", url, {"accept": "text/html"})) as response:
+                    location = response.headers.get("location", "")
+                    if response.status_code in {401, 403} or SIGN_IN.search(location):
+                        return False
+                    if response.status_code not in REDIRECT_CODES or not location:
+                        return True
+                url = normalize_url(location, url)
+                if origin(url) not in self.allowed_origins:
+                    return True
+        except (httpx.HTTPError, Refused, ValueError):
+            if not self.budget_reason:
+                self._temporary_hold(origin(url), "Network error checking the sign-in")
+        return True
+
+    def gate(self, url, landed, title, password):
+        """Record a sign-in or challenge page found where `url` should have content."""
+        if password:
+            self.check_sign_in(url, "" if normalize_url(url) == self.home else landed)
+        else:
+            self.hold_access(origin(landed), "challenge page")
+        self.gap(landed, "access_page", title, kind="document", retryable=self.sign_in_needed)
 
     def _read(self, response, limit):
         size = response.headers.get("content-length", "")
@@ -261,7 +286,7 @@ class Network:
                     if code in REDIRECT_CODES and response.headers.get("location"):
                         redirect = normalize_url(response.headers["location"], url)
                         if origin(redirect) != site:
-                            self._check_session(site, redirect)
+                            self.check_sign_in(url, redirect)
                             raise Refused("robots.txt redirected outside its origin")
                         url = redirect
                         continue
@@ -355,8 +380,8 @@ class Network:
             if self.session and code in {401, 403}:
                 # A signed-in account can lack access to one page or API. Keep crawling the rest.
                 if kind == "document":
-                    self._check_session(site)
-                self.gap(url, "access_denied", status=code, kind=kind, retryable=self.session_expired)
+                    self.check_sign_in(url)
+                self.gap(url, "access_denied", status=code, kind=kind, retryable=self.sign_in_needed)
                 return None
             if code in ACCESS_STATUS or code in TEMPORARY_STATUS:
                 self._pause(site, response)
@@ -374,8 +399,8 @@ class Network:
                 target = normalize_url(clean_headers["location"], url, keep_fragment=True)
                 if origin(target) not in self.allowed_origins:
                     if kind == "document":
-                        self._check_session(site, target)
-                    self.gap(target, "redirect_out_of_scope", kind=kind, retryable=self.session_expired)
+                        self.check_sign_in(url, target)
+                    self.gap(target, "redirect_out_of_scope", kind=kind, retryable=self.sign_in_needed)
                     return None
                 clean_headers["location"] = target
             if method == "GET" and 200 <= code < 300 and code not in {204, 205}:

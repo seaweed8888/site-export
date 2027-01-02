@@ -11,12 +11,11 @@ dependencies = [
     "httpx[socks]>=0.27,<1",
     "lxml>=5,<7",
     "playwright>=1.48,<2",
+    # Pandoc has no build for Windows on ARM. Site Export also finds one on the PATH.
+    "pypandoc_binary>=1.13; platform_machine != 'ARM64'",
     "pypdf>=5,<7",
     "warcio>=1.7.5,<2",
 ]
-
-[project.optional-dependencies]
-pandoc = ["pypandoc_binary>=1.13"]
 
 [project.scripts]
 site-export = "site_export.cli:main"

@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, field
@@ -14,7 +16,7 @@ from lxml import etree, html
 from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import Page, expect, sync_playwright
 
-from .network import Network
+from .network import SIGN_IN, Network
 from .policy import REDIRECT_CODES, crawl_url, mime_type, normalize_url, origin, path_matches
 
 DOCUMENT_MIMES = {
@@ -26,6 +28,7 @@ CSS_URL = re.compile(r"""url\(\s*(?:"([^"]+)"|'([^']+)'|([^\s)]+))\s*\)|@import\
 CHALLENGE_TITLE = re.compile(
     r"^(?:just a moment\b|access denied\b|verify (?:that )?you are human\b|captcha\b)", re.I
 )
+SESSIONS = Path(os.path.expanduser("~/.site-export"))
 BROWSER_NETWORK_ARGS = [
     "--proxy-server=http://127.0.0.1:9",
     "--proxy-bypass-list=<-loopback>",
@@ -219,8 +222,7 @@ class StaticEngine:
             return None
         title = document.xpath("normalize-space(string((//title | //h1)[1]))")
         if looks_like_gate(title, document.xpath("boolean(//input[@type='password'])")):
-            self.network.hold_access(origin(response.url), "login or challenge page")
-            self.network.gap(response.url, "access_page", title, kind="document")
+            self.network.gate(url, response.url, title, document.xpath("boolean(//input[@type='password'])"))
             return None
         self._capture_assets(document, response.url)
         return Snapshot(response.url, title, body, suffix, document_links(document, response.url),
@@ -277,6 +279,18 @@ def browser_options(executable=None, *, headless=True, offline=False):
     }
 
 
+def launch(playwright, **options):
+    """Start Chromium, downloading Playwright's build the first time it is needed."""
+    try:
+        return playwright.chromium.launch(**options)
+    except BrowserError as error:
+        if options.get("executable_path") or "Executable doesn't exist" not in str(error):
+            raise
+    print("Downloading Chromium. This happens once.", flush=True)
+    subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"])
+    return playwright.chromium.launch(**options)
+
+
 def browser_context(browser, user_agent, timeout, *, session=None):
     context = browser.new_context(
         service_workers="block", accept_downloads=False, user_agent=user_agent,
@@ -326,16 +340,30 @@ def write_private(path: Path, value):
     temporary.replace(path)
 
 
-def login(url, session: Path, executable=None):
+def session_file(url):
+    """Where the sign-in for a site is kept when no --session is given."""
+    return SESSIONS / (urlsplit(url).netloc.replace(":", "-") + ".json")
+
+
+def signed_in(context, url):
+    """Ask for the start page with the window's cookies and see whether the site still wants a sign-in."""
+    response = context.request.get(url)
+    return response.ok and origin(response.url) == origin(url) and not SIGN_IN.search(response.url)
+
+
+def login(url, session: Path, executable=None, *, close_when_done=False):
     """Open a normal window for a person to sign in, then save the session they created."""
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            headless=False, executable_path=find_browser(executable), ignore_default_args=["--enable-automation"],
-        )
+        browser = launch(playwright, headless=False, executable_path=find_browser(executable),
+                         ignore_default_args=["--enable-automation"])
         context = browser.new_context(no_viewport=True, storage_state=session if session.is_file() else None)
         cookies = []
         storage = {}
-        print(f"Sign in in the browser window. Close it after {url} loads.", flush=True)
+        print("Sign in in the browser window. "
+              + ("It closes by itself when you are in." if close_when_done else f"Close it after {url} loads."),
+              flush=True)
+        steady = 0
+        previous = ""
         context.new_page().goto(url, wait_until="commit")
         # Poll instead of calling storage_state(), which opens a helper tab for each origin.
         while browser.is_connected() and context.pages:
@@ -345,8 +373,18 @@ def login(url, session: Path, executable=None):
                 for page in context.pages:
                     storage[origin(page.url)] = page.evaluate(
                         "() => Object.entries(localStorage).map(([name, value]) => ({name, value}))")
+                if close_when_done:
+                    page = context.pages[0]
+                    waiting = (origin(page.url) != origin(url) or SIGN_IN.search(page.url)
+                               or page.locator("input[type='password']:visible").count())
+                    steady = 0 if waiting or page.url != previous else steady + 1
+                    previous = page.url
+                    # Three quiet seconds, so a page that is about to redirect to sign-in does not count.
+                    if steady == 15 and signed_in(context, url):
+                        break
             except (BrowserError, IndexError):
                 continue  # a page is between documents, or the window just closed
+        browser.close()
     if origin(url) not in storage or not (cookies or any(storage.values())):
         raise ValueError(f"the window closed before sign-in reached {origin(url)}. Nothing was saved. "
                          "Run login again and wait for the site itself to load.")
@@ -405,6 +443,7 @@ class BrowserEngine:
         self.scroll_steps = scroll_steps
         self.session = Path(session) if session else None
         self.headless = headless
+        self.url = ""  # the page being captured
         self.playwright = None
         self.browser = None
         self.context = None
@@ -412,8 +451,7 @@ class BrowserEngine:
     def __enter__(self):
         try:
             self.playwright = sync_playwright().start()
-            self.browser = self.playwright.chromium.launch(
-                **browser_options(self.executable, headless=self.headless))
+            self.browser = launch(self.playwright, **browser_options(self.executable, headless=self.headless))
             self.context = browser_context(self.browser, self.network.user_agent, self.network.limits.timeout,
                                            session=self.session)
             if self.session:
@@ -427,7 +465,7 @@ class BrowserEngine:
 
     def __exit__(self, *_):
         try:
-            if self.network.session and not self.network.session_expired:
+            if self.network.session and not self.network.sign_in_needed:
                 write_private(self.session, self.context.storage_state())
         except BrowserError:
             pass  # the browser is already gone, so the previous session file stands
@@ -461,6 +499,8 @@ class BrowserEngine:
         if main_document:
             if not self.page_allowed(request.url):
                 self.network.gap(request.url, "document_out_of_scope", kind="document")
+                if self.url:
+                    self.network.check_sign_in(self.url, request.url)
                 # "aborted" keeps a person's recording window on the current page.
                 route.abort("blockedbyclient" if self.headless else "aborted")
                 return
@@ -473,7 +513,12 @@ class BrowserEngine:
             if main_document and not self.page_allowed(target):
                 self.network.gap(target, "document_out_of_scope", kind="document")
                 response = None
-            elif not main_document:
+            elif main_document:
+                # A redirected page load would skip this handler, so the page moves itself to the target.
+                address = json.dumps(target).replace("<", "\\u003c")
+                route.fulfill(content_type="text/html", body=f"<script>location.replace({address})</script>")
+                return
+            else:
                 response = self.network.follow(target, method=request.method, headers=headers, kind=kind)
         if response is None:
             route.abort("blockedbyclient")
@@ -482,6 +527,7 @@ class BrowserEngine:
 
     def capture(self, url, actions=(), screenshot_dir=None, page_id=""):
         before = self.network.deferred
+        self.url = url
         headers = {"accept": ACCEPT_HTML}
         target = self.network.follow(url, headers=headers, kind="document", allowed_url=self.page_allowed)
         if target is None or not 200 <= target.status < 300:
@@ -499,9 +545,11 @@ class BrowserEngine:
             page.goto(final_navigation, wait_until="domcontentloaded")
             settle(page, scroll=self.scroll_steps)
             title = page.title()
-            if looks_like_gate(title, page.locator("input[type='password']:visible").count()):
-                self.network.hold_access(origin(page.url), "login or challenge page")
-                self.network.gap(page.url, "access_page", title, kind="document")
+            if self.network.sign_in_needed:
+                return None  # a script on the page redirected to the sign-in page
+            password = page.locator("input[type='password']:visible").count()
+            if looks_like_gate(title, password):
+                self.network.gate(url, page.url, title, password)
                 return None
             snapshot = self._snapshot(page, title, screenshot_dir, page_id, target.status)
             snapshot.resources = dict(resources)
@@ -543,7 +591,18 @@ class BrowserEngine:
 
         self.context.on("page", watch)
         self.context.add_init_script(RECORD_CLICKS)
-        self.context.new_page().goto(url, wait_until="domcontentloaded")
+        self.url = url
+        target = self.network.follow(url, headers={"accept": ACCEPT_HTML}, kind="document",
+                                     allowed_url=self.page_allowed)
+        if self.network.sign_in_needed:
+            return
+        page = self.context.new_page()
+        page.goto(target.url if target and target.url != normalize_url(url) else url, wait_until="domcontentloaded")
+        if SIGN_IN.search(page.url):
+            self.network.gate(url, page.url, page.title(), password=True)
+        if self.network.sign_in_needed:
+            return
+        self.url = ""
         while events or self.context.pages:
             if not events:
                 try:
@@ -564,6 +623,8 @@ class BrowserEngine:
                     if not self.page_allowed(page.url):
                         continue
                     settle(page)
+                    if any(later in {"leave", "load"} and other == page for later, other, _ in events):
+                        continue  # this document redirected to another, which gets its own record
                     page_id = next_id()
                     snapshot = self._snapshot(page, page.title(), screenshot_dir, page_id, 200)
                     snapshot.resources = dict(value)

@@ -2,6 +2,7 @@
 
 import argparse
 import math
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -12,7 +13,7 @@ from playwright.sync_api import Error as BrowserError
 from . import __version__
 from .context import build_context
 from .crawl import capture, resume
-from .engines import login
+from .engines import login, session_file
 from .html_export import check_links, write_html
 from .policy import crawl_url
 from .replay import replay, verify
@@ -56,7 +57,9 @@ def add_scope(command, *, time_limit):
     """Add the options that decide which requests a live capture may make."""
     command.add_argument("url")
     command.add_argument("--out", type=Path, help="new output directory, defaults to site-export-HOST")
-    command.add_argument("--session", type=Path, help="signed-in session file from the login command")
+    account = command.add_mutually_exclusive_group()
+    account.add_argument("--session", type=Path, help="session file to use instead of the one saved for this site")
+    account.add_argument("--signed-out", action="store_true", help="ignore the saved sign-in and never ask for one")
     command.add_argument("--page-origin", action="append", default=[], help="additional permitted page origin")
     command.add_argument("--asset-origin", action="append", default=[], help="permitted CDN or API origin")
     command.add_argument("--path-prefix", type=path_prefix, default="/", help="limit pages to a subtree")
@@ -87,7 +90,8 @@ def parse_args(argv):
 
     sign_in = commands.add_parser("login", help="sign in by hand and save the session for capture")
     sign_in.add_argument("url")
-    sign_in.add_argument("--session", type=Path, required=True, help="file for the saved session, kept private")
+    sign_in.add_argument("--session", type=Path, help="file for the saved session, kept private. "
+                         "Defaults to one per site in ~/.site-export")
 
     recorder = commands.add_parser("record", help="browse by hand and save each page and click")
     add_scope(recorder, time_limit=4 * 3600)
@@ -153,6 +157,9 @@ def parse_args(argv):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and re.match(r"https?://", argv[0], re.I):
+        argv.insert(0, "capture")
     args = parse_args(argv)
     try:
         if args.command in {"capture", "record"}:
@@ -160,7 +167,8 @@ def main(argv=None):
         if args.command == "resume":
             return resume(args)
         if args.command == "login":
-            login(crawl_url(args.url), args.session.expanduser().resolve(), args.browser_executable)
+            url = crawl_url(args.url)
+            login(url, (args.session or session_file(url)).expanduser().resolve(), args.browser_executable)
             return 0
         if args.command == "import":
             return import_wacz(args)

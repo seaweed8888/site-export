@@ -14,13 +14,13 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from lxml import etree
 from playwright.sync_api import Error as BrowserError
 
 from .archive import Archive
-from .engines import Action, BrowserEngine, StaticEngine
+from .engines import Action, BrowserEngine, StaticEngine, login, session_file
 from .network import TEMPORARY_STATUS, Limits, Network
 from .policy import crawl_url, media_url, origin, path_matches
 from .progress import CrawlProgress, progress_message, write_progress
@@ -179,20 +179,62 @@ def save_snapshot(snapshot, requested_url, root, page_id):
 
 
 def capture(args):
+    # Check the options first, so that a typo does not leave an empty folder behind.
     seed = crawl_url(args.url)
+    if not path_matches(args.path_prefix.rstrip("/") or "/", seed):
+        raise ValueError("the starting URL falls outside --path-prefix")
+    for value in [*args.page_origin, *args.asset_origin, *(urljoin(seed, page) for page in args.seed)]:
+        crawl_url(value)
     if args.session:
         if args.engine == "static":
             raise ValueError("--session needs the browser engine")
         args.session = args.session.expanduser().resolve(strict=True)
+    elif args.engine != "static" and not args.signed_out and session_file(seed).is_file():
+        args.session = session_file(seed)
+        print(f"Using your saved sign-in for {urlsplit(seed).netloc}. Pass --signed-out to capture without it.")
     actions = load_actions(args.scenario, seed)
     root = (args.out or Path("site-export-" + seed.split("/")[2].replace(":", "-"))).resolve()
+    if root.exists():
+        raise ValueError(f'{root} already exists. Run `site-export resume "{root}"` to continue a capture, '
+                         "or choose a new folder with --out.")
     root.mkdir(parents=True, exist_ok=False)
     (root / "snapshots").mkdir()
     with Archive(root / "site.har.zip") as archive:
         options = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
         archive.set("options", options)
         archive.set("actions", {url: [asdict(action) for action in steps] for url, steps in actions.items()})
-        return run_capture(args, root, archive, actions)
+        return capture_with_sign_in(args, root, archive, actions)
+
+
+def person_present():
+    """Only open a sign-in window for someone at a terminal. Windows calls the null device a terminal too."""
+    return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
+
+
+def capture_with_sign_in(args, root, archive, actions):
+    """Run the capture. If the site needs an account, let the person sign in once and carry on."""
+    seed = crawl_url(args.url)
+    session = Path(args.session) if getattr(args, "session", None) else session_file(seed)
+    for attempt in range(2):
+        code = run_capture(args, root, archive, actions)
+        if not archive.get("sign_in_needed"):
+            return code
+        if attempt or not person_present() or args.engine == "static" or getattr(args, "signed_out", False):
+            break
+        print("This site needs you to sign in.", flush=True)
+        try:
+            login(seed, session, args.browser_executable, close_when_done=True)
+        except (BrowserError, ValueError) as error:
+            print(f"Site Export: {error}", file=sys.stderr)
+            break
+        args.session = str(session)
+        archive.set("options", {**archive.get("options"), "session": args.session})
+    option = "" if session == session_file(seed) else f' --session "{session}"'
+    reason = ("The site no longer accepts the saved session" if getattr(args, "session", None)
+              else "The site needs an account")
+    print(f"{reason}. Run `site-export login {seed}{option}`, "
+          f"then `site-export resume \"{root}\"{option}`.", file=sys.stderr)
+    return code
 
 
 def resume(args):
@@ -207,9 +249,12 @@ def resume(args):
             value = getattr(args, key)
             if value is not None:
                 options[key] = str(value.expanduser().resolve(strict=True)) if key == "session" else value
+        saved = session_file(crawl_url(options["url"]))
+        if archive.get("sign_in_needed") and not options.get("session") and saved.is_file():
+            options["session"] = str(saved)
         actions = {url: [Action(**step) for step in steps]
                    for url, steps in archive.get("actions", {}).items()}
-        return run_capture(Namespace(**options), root, archive, actions)
+        return capture_with_sign_in(Namespace(**options), root, archive, actions)
 
 
 def export_context(root, source_map, xpath):
@@ -238,10 +283,8 @@ def run_capture(args, root, archive, actions):
     page_origins = {origin(seed), *(origin(crawl_url(value)) for value in args.page_origin)}
     asset_origins = page_origins | {origin(crawl_url(value)) for value in args.asset_origin}
     prefix = args.path_prefix.rstrip("/") or "/"
-    if not path_matches(prefix, seed):
-        raise ValueError("the starting URL falls outside --path-prefix")
     checkpoint = archive.get("crawl", {})
-    recording = args.command == "record" and not checkpoint
+    recording = args.command == "record" and not checkpoint.get("pages")
     pages = checkpoint.get("pages", [])
     attempted = checkpoint.get("attempted", [])
     processed = set(checkpoint.get("processed", ()))
@@ -292,7 +335,7 @@ def run_capture(args, root, archive, actions):
             print(progress_message(value), flush=True)
 
         engine = StaticEngine(network, page_origins, prefix)
-        has_work = not checkpoint or bool(queue) or sitemap_pending
+        has_work = recording or not checkpoint or bool(queue) or sitemap_pending
         if has_work and args.engine != "static" and saved_engine != "static":
             try:
                 engine = stack.enter_context(BrowserEngine(
@@ -399,6 +442,7 @@ def run_capture(args, root, archive, actions):
                 attempted.append(current)
                 session_attempts += 1
                 page_id = next_page_id()
+                last_response = archive.last_response()
                 started = time.monotonic()
                 snapshot = engine.capture(current, actions.get(current, ()), screenshots, page_id)
                 if (network.deferred != before or network.budget_reason
@@ -414,6 +458,8 @@ def run_capture(args, root, archive, actions):
                     print(f"Saved {snapshot.url}", flush=True)
                 else:
                     processed.add(current)
+                if network.sign_in_needed:
+                    archive.discard_after(last_response)
                 save_checkpoint()
                 if sitemap_pending and not tried_sitemap and not network.budget_reason:
                     tried_sitemap = True
@@ -439,8 +485,11 @@ def run_capture(args, root, archive, actions):
             blocked.clear()
             interrupted = True
             network.gap("", "capture_interrupted", kind="crawl")
+        if recording and network.sign_in_needed:
+            archive.discard_after(0)
         queue.extend(blocked)
         blocked.clear()
+        archive.set("sign_in_needed", network.sign_in_needed)
         save_checkpoint()
         show_progress("publishing")
     count = archive.response_count()
@@ -532,10 +581,9 @@ def run_capture(args, root, archive, actions):
     write_progress(progress_path, final_progress)
     print(progress_message(final_progress), flush=True)
     print(f"{status}: {len(pages)} pages, {count} archived responses. {root}")
-    if network.session_expired:
-        print(f"The site no longer accepts the saved session. Run `site-export login {seed} --session {session}`, "
-              f"then `site-export resume {root}`.", file=sys.stderr)
-    elif network.sign_in_url and not session:
-        print(f"The site redirected to a sign-in page. If you have an account, run "
-              f"`site-export login {seed} --session FILE` and capture with `--session FILE`.", file=sys.stderr)
+    if pages:
+        print(f'Open it with `site-export replay "{root}"`.')
+    if network.sign_in_url and not network.sign_in_needed and not session:
+        print(f"Some pages need an account. To include them, run `site-export login {seed}` and capture again.",
+              file=sys.stderr)
     return 0 if pages else 1

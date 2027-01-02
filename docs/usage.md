@@ -26,25 +26,29 @@ See `site-export capture --help` for request, resource, byte, and time budgets.
 
 Pass `--browser-executable` to use another Chromium build, or set `SITE_EXPORT_BROWSER` to make it the default. The value `cloakbrowser` selects the newest build in `~/.cloakbrowser`. Site Export still sends its own `SiteExport` user agent. CloakBrowser hides page errors, so captures made with it omit `javascript_error` gaps.
 
-Site Export honors robots rules and retry deadlines. The browser uses a fresh session unless you pass `--session`, and capture skips state-changing requests and direct audio or video downloads. Coverage depends on the pages and interactions available within the scope.
+Site Export honors robots rules and retry deadlines. The browser uses a fresh session unless you have signed in to the site through Site Export, and capture skips state-changing requests and direct audio or video downloads. Coverage depends on the pages and interactions available within the scope.
 
 ## Capture a site that needs an account
 
-Use an account you hold, on a site whose terms let you keep a copy. Sign in once by hand:
+Use an account you hold, on a site whose terms let you keep a copy. Start the capture as usual. When the start page asks for a sign-in, a browser window opens. Sign in there. The window closes when the site loads, and the capture continues. `record` and `resume` work the same way.
+
+The window opens only when you run the command in a terminal. In a script, or for a site that shows public pages until you sign in, run `login` first and close the window after the site loads:
 
 ```sh
-site-export login "https://lessons.example.org/" --session ~/.site-export/lessons.json
+site-export login "https://lessons.example.org/"
+site-export "https://lessons.example.org/"
 ```
 
-Close the window after the site loads. The session file can open your account, so keep it private and outside any repository or bundle. Then pass it to `capture` or `record`:
+Each site gets one session file in `~/.site-export`, and later captures of that site use it automatically. The file can open your account, so keep it private. Delete it to forget the sign-in.
 
-```sh
-site-export capture "https://lessons.example.org/" --session ~/.site-export/lessons.json --out lessons
-```
+| Option | Use |
+| --- | --- |
+| `--signed-out` | Ignore the saved sign-in and never open a window. |
+| `--session FILE` | Keep the session in another file, such as one for a second account. Pass it to `login` and `capture`. |
 
 Session cookies go only to the origins that set them. They never enter the bundle, but the pages do, so check a signed-in bundle for private content before you share it. Capture skips sign-out links and records pages your account cannot open as `access_denied` gaps.
 
-If the session expires or the site starts refusing it, capture stops and keeps the remaining pages queued. Run `login` again, then `resume` the bundle.
+If the session expires or the site starts refusing it, capture asks you to sign in again. Without a terminal, it stops and keeps the remaining pages queued. Run `login`, then `resume` the bundle.
 
 Two kinds of sign-in are not supported: sites that keep the session in IndexedDB, and apps that load lessons through POST requests or an `Authorization` header. Their pages appear in `gaps.jsonl`.
 
@@ -95,7 +99,7 @@ site-export resume guide-bundle --max-pages 100
 
 The console and `progress.json` show saved and queued pages. After two successful page captures, the ETA uses the median duration of up to 12 recent page captures and the size of the known queue. It can rise as discovery adds pages.
 
-Check `report.json` for the stop reason and `retry_at_unix` before resuming after an origin pause. A timestamp gives the earliest retry for that origin. A null deadline indicates an access hold that requires review. If Pandoc was unavailable during capture, install it and run `resume` to regenerate Markdown from saved snapshots.
+Check `report.json` for the stop reason and `retry_at_unix` before resuming after an origin pause. A timestamp gives the earliest retry for that origin. A null deadline indicates an access hold that requires review. If Pandoc was unavailable during capture, install it from [pandoc.org](https://pandoc.org/installing.html) and run `resume` to regenerate Markdown from saved snapshots.
 
 ## Verify the bundle
 

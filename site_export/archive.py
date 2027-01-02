@@ -74,6 +74,17 @@ class Archive:
     def response_count(self):
         return self.database.execute("SELECT COUNT(*) FROM responses").fetchone()[0]
 
+    def last_response(self):
+        return self.database.execute("SELECT COALESCE(MAX(rowid), 0) FROM responses").fetchone()[0]
+
+    def discard_after(self, row):
+        """Forget responses newer than `row`, so that resume requests them again."""
+        with self.database:
+            self.database.execute("DELETE FROM responses WHERE rowid > ?", (row,))
+            kept = {(entry["response"]["content"].get("_file"),) for entry in self.entries()}
+            unused = set(self.database.execute("SELECT name FROM bodies")) - kept
+            self.database.executemany("DELETE FROM bodies WHERE name = ?", unused)
+
     def publish(self):
         temporary = self.path.with_suffix(".tmp")
         with ZipFile(temporary, mode="w", compression=ZIP_DEFLATED, compresslevel=3) as file:

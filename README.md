@@ -4,20 +4,27 @@ Capture permitted websites for offline replay and source-linked Markdown. Site E
 
 ## Installation
 
-Use Python 3.11 or later. Install Chromium for browser capture and replay. The `pandoc` extra adds the Pandoc converter for Markdown export. Leave it out if Pandoc is already on your PATH.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run one command. uv supplies Python if you don't have it.
 
 ```sh
-git clone https://github.com/seaweed8888/site-export.git
-cd site-export
-python -m pip install ".[pandoc]"
-python -m playwright install chromium
+uv tool install git+https://github.com/seaweed8888/site-export
 ```
 
-Run `python -m site_export` if the `site-export` command is outside your PATH.
+With Python 3.11 or later and Git, `python -m pip install git+https://github.com/seaweed8888/site-export` works too. Run `python -m site_export` if the `site-export` command is outside your PATH.
+
+The first capture downloads Chromium, which takes about 1 GB of disk space.
 
 ## Quick start
 
-Replace the example URL and path prefix with a section of a site you have permission to archive. Choose a new output directory.
+Use a site you have permission to archive.
+
+```sh
+site-export "https://docs.example.org/"
+```
+
+Site Export saves up to 50 linked pages in a new `site-export-docs.example.org` folder and prints the command that opens them. If the site needs an account, a browser window opens. Sign in there, and the capture continues by itself.
+
+To save one section of a site and check the result:
 
 ```sh
 site-export capture "https://docs.example.org/guide/" --path-prefix /guide --engine browser --out guide-bundle
@@ -29,8 +36,8 @@ Open `guide-bundle/START_HERE.md` for the bundle index. Review `report.json` and
 
 | Command | Use |
 | --- | --- |
-| `login` | Sign in by hand once and save the session for later captures. |
-| `capture` | Save linked pages and resources within a defined scope. |
+| `capture` | Save linked pages and resources within a defined scope. This is the default when you give only a URL. |
+| `login` | Sign in before a capture, for sites that show public pages until you do. |
 | `record` | Browse by hand and save each page and click as a replayable step. |
 | `resume` | Continue from a saved queue after an interruption, budget limit, or cooldown. |
 | `replay` | Open a captured page or recorded interaction in Chromium offline. |
@@ -43,12 +50,14 @@ Open `guide-bundle/START_HERE.md` for the bundle index. Review `report.json` and
 
 ## Sites that need an account
 
+Site Export never sees your password. You sign in on the site's own page, and the session is saved in `~/.site-export` so the next capture of that site skips this step. Some sites show public pages until you sign in. For those, sign in first and close the window when you are done:
+
 ```sh
-site-export login "https://lessons.example.org/" --session ~/.site-export/lessons.json
-site-export capture "https://lessons.example.org/" --session ~/.site-export/lessons.json --out lessons
+site-export login "https://lessons.example.org/"
+site-export "https://lessons.example.org/"
 ```
 
-The first command opens a browser window. Sign in, then close it. [Signed-in captures](docs/usage.md#capture-a-site-that-needs-an-account)
+[Signed-in captures](docs/usage.md#capture-a-site-that-needs-an-account)
 
 ## Use a bundle with an agent
 

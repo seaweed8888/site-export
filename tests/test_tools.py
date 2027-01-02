@@ -3,6 +3,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -10,13 +12,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 from playwright.sync_api import BrowserType, sync_playwright
+from playwright.sync_api import Error as BrowserError
 
-from site_export import cli, engines
+from site_export import cli, crawl, engines
 from site_export.engines import page_html
 from site_export.tutorial_to_context import CONTENT_XPATH, export
 from tests.test_capture import PNG, Fixture
@@ -47,6 +50,8 @@ class Members(Fixture):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if self.server.form and path != "/refresh.js":
+            return self.form_site(path)
         cookies = SimpleCookie(self.headers.get("Cookie", ""))
         token = cookies["token"].value if "token" in cookies else ""
         self.server.hits.append((path, token))
@@ -72,6 +77,38 @@ class Members(Fixture):
         return self.send_payload(403, "text/plain", "no access")
 
 
+    def form_site(self, path):
+        """The same lessons behind a sign-in form on the same origin, reached in the way `form` names."""
+        signed_in = "token=" in self.headers.get("Cookie", "")
+        self.server.hits.append((path, "signed in" if signed_in else ""))
+        form = """<title>Welcome</title><form><input type="password"></form><button onclick="document.cookie =
+            'token=form-secret; path=/'; location = '/'">Sign in</button>"""
+        elsewhere = f"http://localhost:{self.server.server_port}/access"
+        if path == "/access":
+            home = f"http://127.0.0.1:{self.server.server_port}/signin"
+            return self.send_payload(200, "text/html", f"<button onclick=\"location = '{home}'\">Sign in</button>")
+        if path == "/signin":
+            return self.send_payload(302, "text/html", "", Location="/", Set_Cookie="token=form-secret; Path=/; HttpOnly")
+        if self.server.form == "elsewhere" and not signed_in:
+            return self.send_payload(302, "text/html", "", Location=elsewhere)
+        if path == "/robots.txt":
+            return self.send_payload(404, "text/plain", "")
+        if path == "/login":
+            return self.send_payload(200, "text/html", form)
+        if path == "/moved":
+            return self.send_payload(302, "text/html", "", Location="/next")
+        if signed_in or self.server.form == "public":
+            link = "/login" if path == "/" else "/"
+            return self.send_payload(200, "text/html", f'<h1>Lesson {path}</h1><a href="{link}">x</a><a href="/moved">y</a>')
+        if self.server.form == "script elsewhere":
+            return self.send_payload(200, "text/html", f"<script>location = '{elsewhere}'</script>")
+        if self.server.form == "script":
+            return self.send_payload(200, "text/html", "<script>location = '/login'</script>")
+        if self.server.form == "in place":
+            return self.send_payload(200, "text/html", form)
+        return self.send_payload(302, "text/html", "", Location="/login" if path == "/my" else "/my")
+
+
 @unittest.skipUnless(have_browser(), "Chromium is not installed")
 class BrowserToolsTest(unittest.TestCase):
     def setUp(self):
@@ -81,6 +118,7 @@ class BrowserToolsTest(unittest.TestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Members)
         self.server.hits = []
         self.server.blocking = False
+        self.server.form = ""
         self.server.tokens = {"first-secret", "renewed-secret"}
         self.server.sign_in = "http://localhost:9/access?redirect=playbook"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -89,6 +127,9 @@ class BrowserToolsTest(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         self.session = self.root / "session.json"
         self.sign_in("first-secret")
+        saved = patch.object(engines, "SESSIONS", self.root / "sessions")
+        saved.start()
+        self.addCleanup(saved.stop)
 
     def sign_in(self, token):
         self.session.write_text(json.dumps({"cookies": [{
@@ -125,6 +166,102 @@ class BrowserToolsTest(unittest.TestCase):
         with (patch.object(engines, "idle", person),
               patch.object(BrowserType, "launch", lambda self, **options: launch(self, **{**options, "headless": True}))):
             return self.run_cli("login", self.base, "--session", self.session, *flags)
+
+    def one_command(self, name, person, *arguments, command=()):
+        """Run the command a new user types, with `person` working in the sign-in window."""
+        launch = BrowserType.launch
+        flags = ["--browser-executable", EXECUTABLE] if EXECUTABLE else []
+        with (patch.object(engines, "idle", person), patch.object(crawl, "person_present", lambda: True),
+              patch.object(BrowserType, "launch", lambda self, **options: launch(self, **{**options, "headless": True}))):
+            return self.run_cli(*command, self.base, "--out", self.root / name, "--timeout", 5,
+                                *(() if command else ("--delay", 0, *flags)), *arguments)
+
+    def test_one_command_signs_in_and_remembers_the_site(self):
+        def person(page):
+            page.wait_for_timeout(20)
+            if page.locator("button:text('Sign in')").count():
+                page.click("button")
+
+        for form in ("redirect", "script", "in place", "elsewhere", "script elsewhere"):
+            with self.subTest(form=form):
+                self.server.form = form
+                engines.session_file(self.base).unlink(missing_ok=True)
+                code, output = self.one_command(form, person)
+                self.assertEqual(code, 0, output)
+                self.assertIn("This site needs you to sign in", output)
+                pages = self.pages(self.root / form)
+                self.assertEqual({urlsplit(page["url"]).path for page in pages}, {"/", "/next"})
+                for page in pages:
+                    self.assertIn("<h1>Lesson", (self.root / form / page["snapshot"]).read_text(encoding="utf-8"))
+                self.assertEqual(self.run_cli("verify", self.root / form)[0], 0)
+        code, output = self.one_command("again", lambda page: self.fail("asked to sign in twice"))
+        self.assertEqual(code, 0, output)
+        self.assertIn("Using your saved sign-in", output)
+        code, output = self.one_command("signed-out", lambda page: self.fail("asked to sign in"), "--signed-out")
+        self.assertEqual(code, 1, output)
+
+    def test_recording_asks_for_the_sign_in_first(self):
+        arrived = []
+
+        def person(page):
+            page.wait_for_timeout(20)
+            if page.locator("button:text('Sign in')").count():
+                page.click("button")
+            elif page.evaluate("Array.isArray(window.siteExportClicks)"):
+                if urlsplit(page.url).path == "/next":
+                    if page in arrived:
+                        page.close()
+                    arrived.append(page)
+                elif page.locator("a[href='/moved']").count():
+                    page.click("a[href='/moved']")
+
+        for form in ("redirect", "elsewhere"):
+            with self.subTest(form=form):
+                self.server.form = form
+                engines.session_file(self.base).unlink(missing_ok=True)
+                code, output = self.one_command("record " + form, person, command=["record"])
+                self.assertEqual(code, 0, output)
+                pages = self.pages(self.root / ("record " + form))
+                self.assertEqual([urlsplit(page["url"]).path for page in pages], ["/", "/next"],
+                                 "a link that redirects is saved once, at its final address")
+
+    def test_scripts_never_get_a_sign_in_window(self):
+        probe = "from site_export.crawl import person_present; print(person_present())"
+        result = subprocess.run([sys.executable, "-c", probe], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), "False", result.stderr)
+
+    def test_closing_the_sign_in_window_keeps_the_capture_resumable(self):
+        self.server.form = "redirect"
+        code, output = self.one_command("closed", lambda page: page.close())
+        self.assertEqual(code, 1)
+        self.assertIn("site-export resume", output)
+        engines.session_file(self.base).parent.mkdir()
+        self.session.replace(engines.session_file(self.base))
+        code, output = self.run_cli("resume", self.root / "closed")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.pages(self.root / "closed")), 2)
+
+    def test_public_site_with_a_login_page_is_captured(self):
+        self.server.form = "public"
+        code, output = self.one_command("public", lambda page: self.fail("asked to sign in"))
+        self.assertEqual(code, 0, output)
+        self.assertEqual({urlsplit(page["url"]).path for page in self.pages(self.root / "public")}, {"/", "/next"})
+        code, output = self.one_command("typo", None, "--path-prefix", "/elsewhere")
+        self.assertEqual((code, (self.root / "typo").exists()), (2, False), output)
+        code, output = self.one_command("public", None)
+        self.assertEqual(code, 2)
+        self.assertIn("already exists", output)
+
+    def test_missing_chromium_is_downloaded_once(self):
+        started = Mock(side_effect=[BrowserError("Executable doesn't exist at chrome"), "browser"])
+        playwright = Mock(chromium=Mock(launch=started))
+        with patch.object(engines.subprocess, "run") as install, redirect_stdout(io.StringIO()):
+            self.assertEqual(engines.launch(playwright, headless=True), "browser")
+        self.assertEqual(install.call_args.args[0][1:], ["-m", "playwright", "install", "chromium"])
+        started.side_effect = BrowserError("Executable doesn't exist at chrome")
+        with patch.object(engines.subprocess, "run") as install, self.assertRaises(BrowserError):
+            engines.launch(playwright, executable_path="chosen-by-user")
+        install.assert_not_called()
 
     def test_unfinished_login_saves_nothing(self):
         other = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)

@@ -3,7 +3,7 @@
 Use Python 3.11 or later. From the repository root, install the project in an isolated Python environment.
 
 ```sh
-python -m pip install -e ".[pandoc]"
+python -m pip install -e .
 python -m playwright install chromium
 python -m unittest discover -s tests -v
 ```

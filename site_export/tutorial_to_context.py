@@ -91,7 +91,7 @@ def local_target(root, path, reference):
 
 
 def find_pandoc():
-    """Find Pandoc on PATH or inside the optional pypandoc_binary package."""
+    """Find Pandoc on PATH or inside the pypandoc_binary package."""
     found = shutil.which("pandoc")
     if not found:
         try:
