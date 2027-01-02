@@ -20,7 +20,9 @@ from lxml import etree
 from playwright.sync_api import Error as BrowserError
 
 from .archive import Archive
-from .engines import Action, BrowserEngine, StaticEngine, login, session_file
+from .engines import (
+    Action, BrowserEngine, StaticEngine, load_session, login, person_present, profile_file,
+)
 from .network import TEMPORARY_STATUS, Limits, Network
 from .policy import crawl_url, media_url, origin, path_matches
 from .progress import CrawlProgress, progress_message, write_progress
@@ -191,8 +193,8 @@ def capture(args):
         if args.engine == "static":
             raise ValueError("--session needs the browser engine")
         args.session = args.session.expanduser().resolve(strict=True)
-    elif args.engine != "static" and not args.signed_out and session_file(seed).is_file():
-        args.session = session_file(seed)
+    elif args.engine != "static" and not args.signed_out and any(load_session(profile_file(), [seed]).values()):
+        args.session = profile_file()
         print(f"Using your saved sign-in for {urlsplit(seed).netloc}. Pass --signed-out to capture without it.")
     actions = load_actions(args.scenario, seed)
     root = (args.out or Path("site-export-" + seed.split("/")[2].replace(":", "-"))).resolve()
@@ -208,31 +210,28 @@ def capture(args):
         return capture_with_sign_in(args, root, archive, actions)
 
 
-def person_present():
-    """Only ask someone at a terminal to sign in. Windows calls the null device a terminal too."""
-    return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
-
-
 def capture_with_sign_in(args, root, archive, actions):
     """Run the capture. If the site needs an account, let the person sign in once and carry on."""
     seed = crawl_url(args.url)
-    session = Path(args.session) if getattr(args, "session", None) else session_file(seed)
+    session = Path(args.session) if getattr(args, "session", None) else profile_file()
     for attempt in range(2):
         code = run_capture(args, root, archive, actions)
         if not archive.get("sign_in_needed"):
             return code
-        if attempt or not person_present() or args.engine == "static" or getattr(args, "signed_out", False):
+        person = person_present()
+        if attempt or args.engine == "static" or getattr(args, "signed_out", False) or not (person or session.is_file()):
             break
-        print("This site needs you to sign in.", flush=True)
+        print("This site needs an account. Trying your saved sign-ins first." if session.is_file()
+              else "This site needs an account.", flush=True)
         try:
             login(seed, session, args.browser_executable, close_when_done=True,
-                  window=getattr(args, "window", False))
+                  window=getattr(args, "window", False), ask=person)
         except (BrowserError, ValueError) as error:
             print(f"Site Export: {error}", file=sys.stderr)
             break
         args.session = str(session)
         archive.set("options", {**archive.get("options"), "session": args.session})
-    option = "" if session == session_file(seed) else f' --session "{session}"'
+    option = "" if session == profile_file() else f' --session "{session}"'
     reason = ("The site no longer accepts the saved session" if getattr(args, "session", None)
               else "The site needs an account")
     print(f"{reason}. Run `site-export login {seed}{option}`, "
@@ -252,9 +251,8 @@ def resume(args):
             value = getattr(args, key)
             if value is not None:
                 options[key] = str(value.expanduser().resolve(strict=True)) if key == "session" else value
-        saved = session_file(crawl_url(options["url"]))
-        if archive.get("sign_in_needed") and not options.get("session") and saved.is_file():
-            options["session"] = str(saved)
+        if archive.get("sign_in_needed") and not options.get("session") and profile_file().is_file():
+            options["session"] = str(profile_file())
         actions = {url: [Action(**step) for step in steps]
                    for url, steps in archive.get("actions", {}).items()}
         return capture_with_sign_in(Namespace(**options), root, archive, actions)

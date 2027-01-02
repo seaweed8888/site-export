@@ -20,6 +20,7 @@ from playwright.sync_api import Page, expect, sync_playwright
 from .live_view import LiveView
 from .network import SIGN_IN, Network
 from .policy import REDIRECT_CODES, crawl_url, mime_type, normalize_url, origin, path_matches
+from .terminal_sign_in import TerminalSignIn, ask_line
 
 DOCUMENT_MIMES = {
     "application/xhtml+xml": ".html", "text/html": ".html", "application/pdf": ".pdf",
@@ -181,6 +182,11 @@ def looks_like_gate(title, password_input):
     return password_input or bool(CHALLENGE_TITLE.match(title.strip()))
 
 
+def sent_to_sign_in(url, landed):
+    """Many sign-in pages ask only for an email at first, so their address has to give them away."""
+    return bool(SIGN_IN.search(landed)) and not SIGN_IN.search(url)
+
+
 def parse_html(body: bytes):
     return html.document_fromstring(body, parser=html.HTMLParser(no_network=True))
 
@@ -266,8 +272,10 @@ class StaticEngine:
             self.network.gap(response.url, "invalid_html", str(error), kind="document")
             return None
         title = document.xpath("normalize-space(string((//title | //h1)[1]))")
-        if looks_like_gate(title, document.xpath("boolean(//input[@type='password'])")):
-            self.network.gate(url, response.url, title, document.xpath("boolean(//input[@type='password'])"))
+        password = document.xpath("boolean(//input[@type='password'])") or (
+            sent_to_sign_in(url, response.url) and document.xpath("boolean(//input[@type='email' or @type='text'])"))
+        if looks_like_gate(title, password):
+            self.network.gate(url, response.url, title, password)
             return None
         self._capture_assets(document, response.url)
         return Snapshot(response.url, title, body, suffix, document_links(document, response.url),
@@ -393,46 +401,96 @@ def write_private(path: Path, value):
     temporary.replace(path)
 
 
-def session_file(url):
-    """Where the sign-in for a site is kept when no --session is given."""
-    return SESSIONS / (urlsplit(url).netloc.replace(":", "-") + ".json")
+def profile_file():
+    """One file holds the sign-ins for every site, because sites often share one account page."""
+    return SESSIONS / "profile.json"
+
+
+def load_session(path, sites=None):
+    """Read saved sign-ins, limited to what the given sites would receive."""
+    state = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"cookies": [], "origins": []}
+    if sites is None:
+        return state
+    hosts = {urlsplit(site).hostname for site in sites}
+    return {
+        "cookies": [cookie for cookie in state["cookies"] if any(
+            ("." + host).endswith("." + cookie["domain"].lstrip(".")) for host in hosts)],
+        "origins": [item for item in state["origins"] if item["origin"] in {origin(site) for site in sites}],
+    }
+
+
+def save_session(path, before, after):
+    """Merge what changed since `before` into the saved sign-ins, so runs side by side keep each other's.
+
+    shortcut: two runs that save within the same few milliseconds can still collide. Add a file lock if that happens.
+    """
+    def by_key(state):
+        return {(item["name"], item["domain"], item["path"], item.get("partitionKey")): item for item in state["cookies"]}
+
+    saved = load_session(path)
+    cookies, old, new = by_key(saved), by_key(before), by_key(after)
+    for key in old.keys() - new.keys():
+        cookies.pop(key, None)
+    cookies.update({key: item for key, item in new.items() if old.get(key) != item})
+    origins = {item["origin"]: item for item in saved["origins"]}
+    earlier = {item["origin"]: item["localStorage"] for item in before["origins"]}
+    for item in after["origins"]:
+        if item["localStorage"] != earlier.get(item["origin"], []):
+            origins[item["origin"]] = item
+    write_private(path, {
+        "cookies": [item for item in cookies.values() if item["expires"] == -1 or item["expires"] > time.time()],
+        "origins": [item for item in origins.values() if item["localStorage"]],
+    })
+
+
+def person_present():
+    """Only ask someone at a terminal to sign in. Windows calls the null device a terminal too."""
+    return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
 
 
 def signed_in(context, url):
-    """Ask for the start page with the window's cookies and see whether the site still wants a sign-in."""
+    """Ask for the start page with the browser's cookies and see whether the site still wants a sign-in."""
     response = context.request.get(url)
     return response.ok and origin(response.url) == origin(url) and not SIGN_IN.search(response.url)
 
 
-def login(url, session: Path, executable=None, *, close_when_done=False, window=False):
-    """Let a person sign in through a live view or a normal window, then save the session they created."""
+def login(url, session: Path, executable=None, *, close_when_done=False, window=False, ask=True):
+    """Sign in to a site and save the session.
+
+    A sign-in saved for another site may be enough, so try that before asking a person.
+    """
+    saved = load_session(session)
     with sync_playwright() as playwright, ExitStack() as stack:
+        window = window and ask
         browser = launch(playwright, headless=not window, executable_path=find_browser(executable),
                          ignore_default_args=["--enable-automation"])
-        context = browser.new_context(storage_state=session if session.is_file() else None,
-                                      **({"no_viewport": True} if window else {"viewport": {"width": 1280, "height": 800}}))
+        context = browser.new_context(storage_state=saved, **(
+            {"no_viewport": True} if window else {"viewport": {"width": 1280, "height": 800}}))
+        before = {"cookies": context.cookies(), "origins": saved["origins"]}
         cookies = []
         storage = {}
-        steady = 0
-        previous = ""
-        challenged = False
+        quiet = 0
+        previous = None
+        landed = asked = challenged = False
+        view = None
+        started = time.monotonic()
         context.new_page().goto(url, wait_until="commit")
         close_when_done = close_when_done or not signed_in(context, url)
-        if window:
-            view = None
-            print("Sign in in the browser window. "
-                  + ("It closes by itself when you are in." if close_when_done else f"Close it after {url} loads."),
-                  flush=True)
-        else:
-            view = stack.enter_context(LiveView(
+
+        def live_view():
+            return stack.enter_context(LiveView(
                 context, "sign in", "Sign in below. " + ("This finishes by itself when you are in." if close_when_done
                                                          else "Then choose Done."), open_links=True))
+
         # Poll instead of calling storage_state(), which opens a helper tab for each origin.
         while browser.is_connected() and context.pages:
             try:
                 idle(context.pages[0])
-                if view:
-                    view.step()
+                # Once the site opens, the check below decides before the terminal asks anything else.
+                checking = close_when_done and landed and quiet <= 30 and isinstance(view, TerminalSignIn)
+                if view and not checking:
+                    if view.step() is False:
+                        view = live_view()
                     if not challenged and CHALLENGE_TITLE.match(context.pages[-1].title()):
                         challenged = True
                         print("The site is checking for bots. If the page stays like this, run the command again "
@@ -441,24 +499,42 @@ def login(url, session: Path, executable=None, *, close_when_done=False, window=
                 for page in context.pages:
                     storage[origin(page.url)] = page.evaluate(
                         "() => Object.entries(localStorage).map(([name, value]) => ({name, value}))")
-                if close_when_done:
-                    page = context.pages[0]
-                    waiting = (origin(page.url) != origin(url) or SIGN_IN.search(page.url)
-                               or page.locator("input[type='password']:visible").count())
-                    steady = 0 if waiting or page.url != previous else steady + 1
-                    previous = page.url
-                    # Three quiet seconds, so a page that is about to redirect to sign-in does not count.
-                    if steady == 30 and signed_in(context, url):
-                        break
+                page = context.pages[0]
+                landed = not (origin(page.url) != origin(url) or SIGN_IN.search(page.url)
+                              or page.locator("input[type='password']:visible").count())
+                quiet = quiet + 1 if previous == (page.url, landed) else 0
+                previous = (page.url, landed)
+                # Three quiet seconds, so a page that is about to redirect does not count.
+                if close_when_done and landed and quiet == 30 and signed_in(context, url):
+                    break
+                renewing = (close_when_done and before["cookies"] and (landed or quiet < 30)
+                            and time.monotonic() - started < 30)
+                if asked or (renewing and not window):
+                    continue
+                if not ask:
+                    raise ValueError(f"the saved sign-in does not work for {origin(url)}")
+                asked = True
+                if window:
+                    print("Sign in in the browser window. "
+                          + ("It closes by itself when you are in." if close_when_done else f"Close it after {url} loads."),
+                          flush=True)
+                elif person_present() and ask_line(
+                    f"{urlsplit(url).hostname} needs you to sign in. Press Enter to get a link for your browser, "
+                    "or type t to sign in here in the terminal: "
+                ).lower().startswith("t"):
+                    view = TerminalSignIn(context)
+                else:
+                    view = live_view()
             except (BrowserError, IndexError):
-                continue  # a page is between documents, or the window just closed
+                continue  # a page is between documents, or the last one just closed
         browser.close()
-    if origin(url) not in storage or not (cookies or any(storage.values())):
+    if not landed:
         raise ValueError(f"the sign-in ended before it reached {origin(url)}. Nothing was saved. "
                          "Run login again and wait for the site itself to load.")
-    write_private(session, {"cookies": cookies, "origins": [
-        {"origin": site, "localStorage": items} for site, items in storage.items() if items]})
-    print(f"Saved the session to {session}. Keep this file private: it can open your account.")
+    save_session(session, before, {"cookies": cookies, "origins": [
+        {"origin": site, "localStorage": items} for site, items in storage.items()]})
+    print(f"Signed in to {urlsplit(url).hostname}. The sign-in is saved in {session}. "
+          "Keep this file private: it can open your accounts.", flush=True)
 
 
 def assert_number(locator, expected, timeout_ms):
@@ -522,9 +598,11 @@ class BrowserEngine:
         try:
             self.playwright = sync_playwright().start()
             self.browser = launch(self.playwright, **browser_options(self.executable, headless=not (self.recording and self.window)))
+            saved = load_session(self.session, self.network.allowed_origins) if self.session else None
             self.context = browser_context(self.browser, self.network.user_agent, self.network.limits.timeout,
-                                           session=self.session)
-            if self.session:
+                                           session=saved)
+            if saved:
+                self.saved = {"cookies": self.context.cookies(), "origins": saved["origins"]}
                 self.network.session = self.context
             self.context.route("**/*", self._route)
             self.context.route_web_socket("**/*", self._websocket)
@@ -538,7 +616,7 @@ class BrowserEngine:
             self.view.close()
         try:
             if self.network.session and not self.network.sign_in_needed:
-                write_private(self.session, self.context.storage_state())
+                save_session(self.session, self.saved, self.context.storage_state())
         except BrowserError:
             pass  # the browser is already gone, so the previous session file stands
         try:
@@ -619,7 +697,9 @@ class BrowserEngine:
             title = page.title()
             if self.network.sign_in_needed:
                 return None  # a script on the page redirected to the sign-in page
-            password = page.locator("input[type='password']:visible").count()
+            password = page.locator("input[type='password']:visible").count() or (
+                sent_to_sign_in(url, page.url) and page.locator(
+                    "input:visible:not([type=search], [type=checkbox], [type=radio], [type=submit], [type=button])").count())
             if looks_like_gate(title, password):
                 self.network.gate(url, page.url, title, password)
                 return None

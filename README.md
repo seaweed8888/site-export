@@ -22,7 +22,7 @@ Use a site you have permission to archive.
 site-export "https://docs.example.org/"
 ```
 
-Site Export saves up to 50 linked pages in a new `site-export-docs.example.org` folder and prints the command that opens them. If the site needs an account, it prints a link. Open the link, sign in there, and the capture continues by itself.
+Site Export saves up to 50 linked pages in a new `site-export-docs.example.org` folder and prints the command that opens them. If the site needs an account, you can sign in through a link or type your details in the terminal. The capture then continues by itself.
 
 To save one section of a site and check the result:
 
@@ -50,7 +50,12 @@ Open `guide-bundle/START_HERE.md` for the bundle index. Review `report.json` and
 
 ## Sites that need an account
 
-The browser runs in the background. The link shows its page in your own browser, where you can type, paste a code, or open a sign-in link from your email. What you type goes to the site and is never saved. The session is saved in `~/.site-export`, so the next capture of that site skips this step.
+The browser runs in the background. Choose how to sign in when Site Export asks:
+
+- **Link:** open it to see the background browser's page in your own browser. Type there, paste a code, or open a sign-in link from your email. This works with any sign-in page.
+- **Terminal:** type `t`, then answer each question the site asks. Google sign-in and CAPTCHAs need the link.
+
+What you type goes to the site and is never saved. Every sign-in is kept in one profile, `~/.site-export/profile.json`, so you sign in once. Sites that share an account page, such as several courses from one provider, share the sign-in too.
 
 Some sites show public pages until you sign in. For those, sign in first and choose **Done**:
 

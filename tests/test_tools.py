@@ -14,14 +14,14 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 from zipfile import ZipFile
 
 from playwright.sync_api import BrowserType, sync_playwright
 from playwright.sync_api import Error as BrowserError
 
-from site_export import cli, crawl, engines, replay
+from site_export import cli, crawl, engines, replay, terminal_sign_in
 from site_export.engines import page_html
 from site_export.tutorial_to_context import CONTENT_XPATH, export
 from tests.test_capture import PNG, Fixture
@@ -55,6 +55,18 @@ buttons.forEach(button => button.onclick = () => buttons.forEach(other => {
   if (id !== 'one' && open) { region = document.createElement('div'); region.id = id; other.parentElement.after(region); }
   if (region) { region.hidden = !open; region.innerHTML = open ? text[id] : ''; }
 }));</script>"""
+
+
+CODE_FORM = """<!doctype html><title>Log in</title><form><h1>Log in</h1><label>Email <input type="email" required></label>
+<button>Continue</button></form><div hidden><p>Enter the code we sent</p>""" + '<input maxlength="1">' * 6 + """</div><script>
+const form = document.querySelector('form'), boxes = [...document.querySelectorAll('[maxlength]')];
+form.onsubmit = () => { form.hidden = true; document.querySelector('div').hidden = false; return false; };
+boxes.forEach((box, index) => box.oninput = () => {
+  boxes[index + 1]?.focus();
+  if (boxes.map(item => item.value).join('') !== '123456') return;
+  document.cookie = 'token=code-secret; path=/';
+  location = '/';
+});</script>"""
 
 
 def sign_in_by_hand(page):
@@ -109,24 +121,31 @@ class Members(Fixture):
 
     def form_site(self, path):
         """The same lessons behind a sign-in form on the same origin, reached in the way `form` names."""
-        signed_in = "token=" in self.headers.get("Cookie", "")
+        cookies = self.headers.get("Cookie", "")
+        shared = self.server.form == "shared"
+        token = f"token{self.server.server_port}" if shared else "token"  # cookies ignore ports
+        signed_in = token + "=" in cookies
         self.server.hits.append((path, "signed in" if signed_in else ""))
         form = """<title>Welcome</title><form onsubmit="if (password.value === 'Sesame 1') {
             document.cookie = 'token=form-secret; path=/'; location = '/'; } return false">
             <input name="password" type="password" style="position: absolute; left: 0; top: 0; width: 200px; height: 60px">
             <button style="margin-top: 100px">Sign in</button></form>"""
-        elsewhere = f"http://localhost:{self.server.server_port}/access"
+        home = f"http://127.0.0.1:{self.server.server_port}/signin"
+        elsewhere = f"http://localhost:{self.server.account_port}/access?back={home}"
         if path == "/access":
-            home = f"http://127.0.0.1:{self.server.server_port}/signin"
-            return self.send_payload(200, "text/html", f"<button onclick=\"location = '{home}'\">Sign in</button>")
+            home = parse_qs(urlsplit(self.path).query)["back"][0]
+            if shared and "account=" in cookies:
+                return self.send_payload(302, "text/html", "", Location=home)
+            action = f"document.cookie = 'account=me; path=/'; location = '{home}'"
+            return self.send_payload(200, "text/html", f'<button onclick="{action}">Sign in</button>')
         if path == "/signin":
-            return self.send_payload(302, "text/html", "", Location="/", Set_Cookie="token=form-secret; Path=/; HttpOnly")
-        if self.server.form == "elsewhere" and not signed_in:
+            return self.send_payload(302, "text/html", "", Location="/", Set_Cookie=f"{token}=form-secret; Path=/; HttpOnly")
+        if self.server.form in {"elsewhere", "shared"} and not signed_in:
             return self.send_payload(302, "text/html", "", Location=elsewhere)
         if path == "/robots.txt":
             return self.send_payload(404, "text/plain", "")
         if path == "/login":
-            return self.send_payload(200, "text/html", form)
+            return self.send_payload(200, "text/html", CODE_FORM if self.server.form == "code" else form)
         if path == "/moved":
             return self.send_payload(302, "text/html", "", Location="/next")
         if self.server.form == "sections" and path == "/":
@@ -149,21 +168,26 @@ class BrowserToolsTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Members)
-        self.server.hits = []
-        self.server.blocking = False
-        self.server.form = ""
-        self.server.tokens = {"first-secret", "renewed-secret"}
-        self.server.sign_in = "http://localhost:9/access?redirect=playbook"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
+        self.server = self.start_site()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         self.session = self.root / "session.json"
         self.sign_in("first-secret")
         saved = patch.object(engines, "SESSIONS", self.root / "sessions")
         saved.start()
         self.addCleanup(saved.stop)
+
+    def start_site(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Members)
+        server.hits = []
+        server.blocking = False
+        server.form = ""
+        server.account_port = server.server_port
+        server.tokens = {"first-secret", "renewed-secret"}
+        server.sign_in = "http://localhost:9/access?redirect=playbook"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
 
     def sign_in(self, token):
         self.session.write_text(json.dumps({"cookies": [{
@@ -208,11 +232,12 @@ class BrowserToolsTest(unittest.TestCase):
 
         return patch.object(BrowserType, "launch", checked)
 
-    def one_command(self, name, person, *arguments, command=()):
-        """Run the command a new user types, with `person` working in the live view."""
+    def one_command(self, name, person, *arguments, command=(), answer=lambda prompt, secret=False: "", present=True):
+        """Run the command a new user types, with `person` in the live view and `answer` at the terminal."""
         flags = ["--browser-executable", EXECUTABLE] if EXECUTABLE else []
-        with (patch.object(engines, "idle", person), patch.object(crawl, "person_present", lambda: True),
-              self.headless_only()):
+        with (patch.object(engines, "idle", person), patch.object(crawl, "person_present", lambda: present),
+              patch.object(engines, "person_present", lambda: present), patch.object(engines, "ask_line", answer),
+              patch.object(terminal_sign_in, "ask_line", answer), self.headless_only()):
             return self.run_cli(*command, self.base, "--out", self.root / name, "--timeout", 5,
                                 *(() if command else ("--delay", 0, *flags)), *arguments)
 
@@ -220,10 +245,10 @@ class BrowserToolsTest(unittest.TestCase):
         for form in ("redirect", "script", "in place", "elsewhere", "script elsewhere"):
             with self.subTest(form=form):
                 self.server.form = form
-                engines.session_file(self.base).unlink(missing_ok=True)
+                engines.profile_file().unlink(missing_ok=True)
                 code, output = self.one_command(form, sign_in_by_hand)
                 self.assertEqual(code, 0, output)
-                self.assertIn("This site needs you to sign in", output)
+                self.assertIn("This site needs an account", output)
                 pages = self.pages(self.root / form)
                 self.assertEqual({urlsplit(page["url"]).path for page in pages}, {"/", "/next"})
                 for page in pages:
@@ -234,6 +259,72 @@ class BrowserToolsTest(unittest.TestCase):
         self.assertIn("Using your saved sign-in", output)
         code, output = self.one_command("signed-out", lambda page: self.fail("asked to sign in"), "--signed-out")
         self.assertEqual(code, 1, output)
+
+    def test_one_sign_in_covers_sites_that_share_an_account(self):
+        self.server.form = "shared"
+        code, output = self.one_command("first", sign_in_by_hand)
+        self.assertEqual(code, 0, output)
+        for name, present in (("second", True), ("script", False)):
+            other = self.start_site()
+            other.form = "shared"
+            other.account_port = self.server.server_port
+            self.base = f"http://127.0.0.1:{other.server_port}"
+            code, output = self.one_command(name, lambda page: page.wait_for_timeout(20), present=present,
+                                            answer=lambda prompt, secret=False: self.fail("asked to sign in again"))
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(self.pages(self.root / name)), 2)
+        names = {cookie["name"] for cookie in json.loads(engines.profile_file().read_text())["cookies"]}
+        self.assertEqual(len([name for name in names if name.startswith("token")]), 3, "a later site replaced an earlier one")
+
+    def test_sign_in_from_the_terminal(self):
+        self.server.form = "code"
+        prompts = []
+        answers = iter(["t", "", "", "me@example.org", "123456"])
+
+        def answer(prompt, secret=False):
+            prompts.append(prompt)
+            return next(answers)
+
+        code, output = self.one_command("terminal", lambda page: page.wait_for_timeout(20), answer=answer)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(prompts[1:], ["Email: ", prompts[2], "Email: ", "Code: "])
+        self.assertIn("--- 127.0.0.1 ---", output)
+        self.assertIn("1. Continue", output)
+        self.assertIn("/next", [urlsplit(page["url"]).path for page in self.pages(self.root / "terminal")])
+
+    def test_terminal_sign_in_can_switch_to_the_link(self):
+        self.server.form = "redirect"
+        prompts = []
+        answers = iter(["t", "", "link"])
+
+        def answer(prompt, secret=False):
+            prompts.append((prompt, secret))
+            return next(answers)
+
+        code, output = self.one_command(
+            "switch", lambda page: sign_in_by_hand(page) if len(prompts) == 3 else page.wait_for_timeout(20), answer=answer)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(prompts[1], ("password: ", True))
+        self.assertIn("Open this link in your browser to sign in", output)
+
+    def test_runs_side_by_side_keep_each_others_sign_ins(self):
+        def cookie(name, value, expires=-1):
+            return {"name": name, "value": value, "domain": "example.org", "path": "/", "expires": expires}
+
+        def state(*cookies, **storage):
+            return {"cookies": list(cookies), "origins": [
+                {"origin": site, "localStorage": [{"name": "k", "value": value}]} for site, value in storage.items()]}
+
+        path = self.root / "profile.json"
+        start = state(cookie("a", "1"), cookie("b", "1"), cookie("gone", "1"), cookie("old", "1", 5), one="x")
+        engines.save_session(path, state(), start)
+        engines.save_session(path, start, state(cookie("a", "2"), cookie("b", "1"), cookie("gone", "1"), two="y", one="x"))
+        engines.save_session(path, start, state(cookie("a", "1"), cookie("b", "2"), one="x"))
+        saved = engines.load_session(path)
+        self.assertEqual({item["name"]: item["value"] for item in saved["cookies"]}, {"a": "2", "b": "2"})
+        self.assertEqual({item["origin"] for item in saved["origins"]}, {"one", "two"})
+        self.assertEqual(engines.load_session(path, ["https://other.org"]), {"cookies": [], "origins": []})
+        self.assertEqual(len(engines.load_session(path, ["https://docs.example.org"])["cookies"]), 2)
 
     def test_recording_asks_for_the_sign_in_first(self):
         arrived = []
@@ -250,7 +341,7 @@ class BrowserToolsTest(unittest.TestCase):
         for form in ("redirect", "elsewhere"):
             with self.subTest(form=form):
                 self.server.form = form
-                engines.session_file(self.base).unlink(missing_ok=True)
+                engines.profile_file().unlink(missing_ok=True)
                 code, output = self.one_command("record " + form, person, command=["record"])
                 self.assertEqual(code, 0, output)
                 pages = self.pages(self.root / ("record " + form))
@@ -294,7 +385,7 @@ class BrowserToolsTest(unittest.TestCase):
         self.assertIn("Open this link in your browser to view the page", output)
 
     def test_scripts_are_never_asked_to_sign_in(self):
-        probe = "from site_export.crawl import person_present; print(person_present())"
+        probe = "from site_export.engines import person_present; print(person_present())"
         result = subprocess.run([sys.executable, "-c", probe], stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(result.stdout.strip(), "False", result.stderr)
 
@@ -303,8 +394,8 @@ class BrowserToolsTest(unittest.TestCase):
         code, output = self.one_command("closed", lambda page: page.close())
         self.assertEqual(code, 1)
         self.assertIn("site-export resume", output)
-        engines.session_file(self.base).parent.mkdir()
-        self.session.replace(engines.session_file(self.base))
+        engines.profile_file().parent.mkdir()
+        self.session.replace(engines.profile_file())
         code, output = self.run_cli("resume", self.root / "closed")
         self.assertEqual(code, 0, output)
         self.assertEqual(len(self.pages(self.root / "closed")), 2)

@@ -13,7 +13,7 @@ from playwright.sync_api import Error as BrowserError
 from . import __version__
 from .context import build_context
 from .crawl import capture, resume
-from .engines import login, session_file
+from .engines import login, profile_file
 from .html_export import check_links, write_html
 from .policy import crawl_url
 from .replay import replay, verify
@@ -58,7 +58,7 @@ def add_scope(command, *, time_limit):
     command.add_argument("url")
     command.add_argument("--out", type=Path, help="new output directory, defaults to site-export-HOST")
     account = command.add_mutually_exclusive_group()
-    account.add_argument("--session", type=Path, help="session file to use instead of the one saved for this site")
+    account.add_argument("--session", type=Path, help="sign-in file to use instead of ~/.site-export/profile.json")
     account.add_argument("--signed-out", action="store_true", help="ignore the saved sign-in and never ask for one")
     command.add_argument("--page-origin", action="append", default=[], help="additional permitted page origin")
     command.add_argument("--asset-origin", action="append", default=[], help="permitted CDN or API origin")
@@ -91,7 +91,7 @@ def parse_args(argv):
     sign_in = commands.add_parser("login", help="sign in by hand and save the session for capture")
     sign_in.add_argument("url")
     sign_in.add_argument("--session", type=Path, help="file for the saved session, kept private. "
-                         "Defaults to one per site in ~/.site-export")
+                         "Defaults to ~/.site-export/profile.json, shared by every site")
 
     recorder = commands.add_parser("record", help="browse by hand and save each page and click")
     add_scope(recorder, time_limit=4 * 3600)
@@ -171,7 +171,7 @@ def main(argv=None):
             return resume(args)
         if args.command == "login":
             url = crawl_url(args.url)
-            login(url, (args.session or session_file(url)).expanduser().resolve(), args.browser_executable,
+            login(url, (args.session or profile_file()).expanduser().resolve(), args.browser_executable,
                   window=args.window)
             return 0
         if args.command == "import":
