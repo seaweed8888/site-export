@@ -207,7 +207,7 @@ def capture(args):
 
 
 def person_present():
-    """Only open a sign-in window for someone at a terminal. Windows calls the null device a terminal too."""
+    """Only ask someone at a terminal to sign in. Windows calls the null device a terminal too."""
     return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
 
 
@@ -223,7 +223,8 @@ def capture_with_sign_in(args, root, archive, actions):
             break
         print("This site needs you to sign in.", flush=True)
         try:
-            login(seed, session, args.browser_executable, close_when_done=True)
+            login(seed, session, args.browser_executable, close_when_done=True,
+                  window=getattr(args, "window", False))
         except (BrowserError, ValueError) as error:
             print(f"Site Export: {error}", file=sys.stderr)
             break
@@ -340,7 +341,7 @@ def run_capture(args, root, archive, actions):
             try:
                 engine = stack.enter_context(BrowserEngine(
                     network, page_origins, prefix, args.browser_executable, args.scroll_steps,
-                    session=session, headless=not recording,
+                    session=session, recording=recording, window=getattr(args, "window", False),
                 ))
             except BrowserError as error:
                 fallback = str(error).splitlines()[0]
@@ -418,7 +419,6 @@ def run_capture(args, root, archive, actions):
         tried_sitemap = False
         try:
             if recording:
-                print("Work through the pages, then close the browser window to save the recording.", flush=True)
                 for page_id, snapshot in engine.record(seed, screenshots, next_page_id):
                     pages.append(save_snapshot(snapshot, snapshot.url, root, page_id))
                     attempted.append(snapshot.url)

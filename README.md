@@ -22,7 +22,7 @@ Use a site you have permission to archive.
 site-export "https://docs.example.org/"
 ```
 
-Site Export saves up to 50 linked pages in a new `site-export-docs.example.org` folder and prints the command that opens them. If the site needs an account, a browser window opens. Sign in there, and the capture continues by itself.
+Site Export saves up to 50 linked pages in a new `site-export-docs.example.org` folder and prints the command that opens them. If the site needs an account, it prints a link. Open the link, sign in there, and the capture continues by itself.
 
 To save one section of a site and check the result:
 
@@ -50,7 +50,9 @@ Open `guide-bundle/START_HERE.md` for the bundle index. Review `report.json` and
 
 ## Sites that need an account
 
-Site Export never sees your password. You sign in on the site's own page, and the session is saved in `~/.site-export` so the next capture of that site skips this step. Some sites show public pages until you sign in. For those, sign in first and close the window when you are done:
+The browser runs in the background. The link shows its page in your own browser, where you can type, paste a code, or open a sign-in link from your email. What you type goes to the site and is never saved. The session is saved in `~/.site-export`, so the next capture of that site skips this step.
+
+Some sites show public pages until you sign in. For those, sign in first and choose **Done**:
 
 ```sh
 site-export login "https://lessons.example.org/"

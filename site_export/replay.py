@@ -13,8 +13,9 @@ from playwright.sync_api import sync_playwright
 
 from .crawl import read_jsonl, write_json
 from .engines import (
-    Action, browser_context, browser_options, launch, page_html, parse_html, perform_action, settle,
+    Action, browser_context, browser_options, idle, launch, page_html, parse_html, perform_action, settle,
 )
+from .live_view import LiveView
 from .policy import crawl_url
 
 SCREENSHOT_REVIEW = 0.98
@@ -104,7 +105,7 @@ def play_state(page, state, timeout):
         raise ValueError(f"expected {saved_url}, got {page.url}")
 
 
-def replay(root, url, executable, timeout, state_id=None):
+def replay(root, url, executable, timeout, state_id=None, window=False):
     report, pages = load_bundle(root)
     if state_id:
         record = next((page for page in pages if any(
@@ -124,7 +125,7 @@ def replay(root, url, executable, timeout, state_id=None):
         return
     url = record["url"]
     with sync_playwright() as playwright:
-        browser = launch(playwright, **browser_options(executable, headless=False, offline=True))
+        browser = launch(playwright, **browser_options(executable, headless=not window, offline=True))
         try:
             context = offline_context(browser, root, report, timeout)
             page = context.new_page()
@@ -136,8 +137,17 @@ def replay(root, url, executable, timeout, state_id=None):
                     if state["id"] == state_id:
                         break
                 url = page.url
-            print(f"Replaying {url}. Close the replay tab to exit.", flush=True)
-            page.wait_for_event("close", timeout=0)
+            print(f"Replaying {url}.", flush=True)
+            if window:
+                page.wait_for_event("close", timeout=0)
+                return
+            with LiveView(context, "view the page", "Offline replay. Choose Done to stop.") as view:
+                while context.pages:
+                    try:
+                        idle(context.pages[-1])
+                        view.step()
+                    except BrowserError:
+                        continue  # a page closed itself
         finally:
             if browser.is_connected():
                 browser.close()

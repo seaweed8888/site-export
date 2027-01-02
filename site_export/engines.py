@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, deque
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -16,6 +17,7 @@ from lxml import etree, html
 from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import Page, expect, sync_playwright
 
+from .live_view import LiveView
 from .network import SIGN_IN, Network
 from .policy import REDIRECT_CODES, crawl_url, mime_type, normalize_url, origin, path_matches
 
@@ -326,8 +328,8 @@ def page_html(page: Page):
 
 
 def idle(page: Page):
-    """Wait between checks while a person uses the recording window."""
-    page.wait_for_timeout(200)
+    """Wait between checks while a person uses the page."""
+    page.wait_for_timeout(100)
 
 
 def write_private(path: Path, value):
@@ -351,24 +353,39 @@ def signed_in(context, url):
     return response.ok and origin(response.url) == origin(url) and not SIGN_IN.search(response.url)
 
 
-def login(url, session: Path, executable=None, *, close_when_done=False):
-    """Open a normal window for a person to sign in, then save the session they created."""
-    with sync_playwright() as playwright:
-        browser = launch(playwright, headless=False, executable_path=find_browser(executable),
+def login(url, session: Path, executable=None, *, close_when_done=False, window=False):
+    """Let a person sign in through a live view or a normal window, then save the session they created."""
+    with sync_playwright() as playwright, ExitStack() as stack:
+        browser = launch(playwright, headless=not window, executable_path=find_browser(executable),
                          ignore_default_args=["--enable-automation"])
-        context = browser.new_context(no_viewport=True, storage_state=session if session.is_file() else None)
+        context = browser.new_context(storage_state=session if session.is_file() else None,
+                                      **({"no_viewport": True} if window else {"viewport": {"width": 1280, "height": 800}}))
         cookies = []
         storage = {}
-        print("Sign in in the browser window. "
-              + ("It closes by itself when you are in." if close_when_done else f"Close it after {url} loads."),
-              flush=True)
         steady = 0
         previous = ""
+        challenged = False
         context.new_page().goto(url, wait_until="commit")
+        close_when_done = close_when_done or not signed_in(context, url)
+        if window:
+            view = None
+            print("Sign in in the browser window. "
+                  + ("It closes by itself when you are in." if close_when_done else f"Close it after {url} loads."),
+                  flush=True)
+        else:
+            view = stack.enter_context(LiveView(
+                context, "sign in", "Sign in below. " + ("This finishes by itself when you are in." if close_when_done
+                                                         else "Then choose Done."), open_links=True))
         # Poll instead of calling storage_state(), which opens a helper tab for each origin.
         while browser.is_connected() and context.pages:
             try:
                 idle(context.pages[0])
+                if view:
+                    view.step()
+                    if not challenged and CHALLENGE_TITLE.match(context.pages[-1].title()):
+                        challenged = True
+                        print("The site is checking for bots. If the page stays like this, run the command again "
+                              "with --window.", flush=True)
                 cookies = context.cookies()
                 for page in context.pages:
                     storage[origin(page.url)] = page.evaluate(
@@ -380,13 +397,13 @@ def login(url, session: Path, executable=None, *, close_when_done=False):
                     steady = 0 if waiting or page.url != previous else steady + 1
                     previous = page.url
                     # Three quiet seconds, so a page that is about to redirect to sign-in does not count.
-                    if steady == 15 and signed_in(context, url):
+                    if steady == 30 and signed_in(context, url):
                         break
             except (BrowserError, IndexError):
                 continue  # a page is between documents, or the window just closed
         browser.close()
     if origin(url) not in storage or not (cookies or any(storage.values())):
-        raise ValueError(f"the window closed before sign-in reached {origin(url)}. Nothing was saved. "
+        raise ValueError(f"the sign-in ended before it reached {origin(url)}. Nothing was saved. "
                          "Run login again and wait for the site itself to load.")
     write_private(session, {"cookies": cookies, "origins": [
         {"origin": site, "localStorage": items} for site, items in storage.items() if items]})
@@ -435,14 +452,16 @@ class BrowserEngine:
     name = "browser"
 
     def __init__(self, network: Network, page_origins, prefix, executable, scroll_steps,
-                 *, session=None, headless=True):
+                 *, session=None, recording=False, window=False):
         self.network = network
         self.page_origins = page_origins
         self.prefix = prefix
         self.executable = executable
         self.scroll_steps = scroll_steps
         self.session = Path(session) if session else None
-        self.headless = headless
+        self.recording = recording
+        self.window = window  # show a recording in a normal window instead of a live view
+        self.view = None
         self.url = ""  # the page being captured
         self.playwright = None
         self.browser = None
@@ -451,7 +470,7 @@ class BrowserEngine:
     def __enter__(self):
         try:
             self.playwright = sync_playwright().start()
-            self.browser = launch(self.playwright, **browser_options(self.executable, headless=self.headless))
+            self.browser = launch(self.playwright, **browser_options(self.executable, headless=not (self.recording and self.window)))
             self.context = browser_context(self.browser, self.network.user_agent, self.network.limits.timeout,
                                            session=self.session)
             if self.session:
@@ -464,6 +483,8 @@ class BrowserEngine:
             raise
 
     def __exit__(self, *_):
+        if self.view:
+            self.view.close()
         try:
             if self.network.session and not self.network.sign_in_needed:
                 write_private(self.session, self.context.storage_state())
@@ -501,8 +522,8 @@ class BrowserEngine:
                 self.network.gap(request.url, "document_out_of_scope", kind="document")
                 if self.url:
                     self.network.check_sign_in(self.url, request.url)
-                # "aborted" keeps a person's recording window on the current page.
-                route.abort("blockedbyclient" if self.headless else "aborted")
+                # "aborted" keeps a person's recording on the current page.
+                route.abort("aborted" if self.recording else "blockedbyclient")
                 return
         headers = request.headers
         response = self.network.fetch(request.url, method=request.method, headers=headers, kind=kind)
@@ -603,10 +624,16 @@ class BrowserEngine:
         if self.network.sign_in_needed:
             return
         self.url = ""
+        if self.window:
+            print("Work through the pages, then close the browser window to save the recording.", flush=True)
+        else:
+            self.view = LiveView(self.context, "record", "Work through the pages, then choose Done to save the recording.")
         while events or self.context.pages:
             if not events:
                 try:
                     idle(self.context.pages[0])
+                    if self.view:
+                        self.view.step()
                     for page in self.context.pages:
                         for frame in page.frames:
                             kind = "click" if frame == page.main_frame else "frame click"

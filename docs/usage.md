@@ -30,9 +30,11 @@ Site Export honors robots rules and retry deadlines. The browser uses a fresh se
 
 ## Capture a site that needs an account
 
-Use an account you hold, on a site whose terms let you keep a copy. Start the capture as usual. When the start page asks for a sign-in, a browser window opens. Sign in there. The window closes when the site loads, and the capture continues. `record` and `resume` work the same way.
+Use an account you hold, on a site whose terms let you keep a copy. Start the capture as usual. When the start page asks for a sign-in, Site Export prints a link. Open it in your browser to see the page that the background browser is showing, and sign in there. If the site emails you a sign-in link, paste it into the box at the top. The capture continues when the site loads. `record` and `resume` work the same way.
 
-The window opens only when you run the command in a terminal. In a script, or for a site that shows public pages until you sign in, run `login` first and close the window after the site loads:
+The link works only on your computer and stops working when you finish. Password managers cannot fill in the page, but you can paste into it.
+
+Site Export asks only when you run the command in a terminal. In a script, or for a site that shows public pages until you sign in, run `login` first and choose **Done** after the site loads:
 
 ```sh
 site-export login "https://lessons.example.org/"
@@ -43,7 +45,8 @@ Each site gets one session file in `~/.site-export`, and later captures of that 
 
 | Option | Use |
 | --- | --- |
-| `--signed-out` | Ignore the saved sign-in and never open a window. |
+| `--signed-out` | Ignore the saved sign-in and never ask for one. |
+| `--window` | Open a normal browser window instead of printing a link. Use it if the site blocks background browsers or you use a screen reader. `login`, `record`, and `replay` accept it too. |
 | `--session FILE` | Keep the session in another file, such as one for a second account. Pass it to `login` and `capture`. |
 
 Session cookies go only to the origins that set them. They never enter the bundle, but the pages do, so check a signed-in bundle for private content before you share it. Capture skips sign-out links and records pages your account cannot open as `access_denied` gaps.
@@ -60,7 +63,7 @@ Use `record` when the sequence matters or is hard to describe in a scenario file
 site-export record "https://lessons.example.org/unit-1" --out unit-1
 ```
 
-Work through the lesson in the window, then close it. Each document becomes a page, and each click becomes a step with its own snapshot and screenshot. `verify` and `replay --state` run the same steps offline. Typed text, drag gestures, and clicks inside iframes are not recorded as steps.
+Open the link it prints, work through the lesson, then choose **Done**. Each document becomes a page, and each click becomes a step with its own snapshot and screenshot. `verify` and `replay --state` run the same steps offline. Typed text, drag gestures, and clicks inside iframes are not recorded as steps.
 
 ## Script browser interactions
 

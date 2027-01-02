@@ -13,13 +13,15 @@ from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 from zipfile import ZipFile
 
 from playwright.sync_api import BrowserType, sync_playwright
 from playwright.sync_api import Error as BrowserError
 
-from site_export import cli, crawl, engines
+from site_export import cli, crawl, engines, replay
 from site_export.engines import page_html
 from site_export.tutorial_to_context import CONTENT_XPATH, export
 from tests.test_capture import PNG, Fixture
@@ -36,6 +38,17 @@ document.querySelector('#host').attachShadow({mode: 'open'}).innerHTML = '<p>Sha
 document.querySelector('#drawing').getContext('2d').fillRect(0, 0, 4, 4);
 document.querySelector('#reveal').onclick = () => { document.querySelector('#answer').hidden = false; };
 </script></body></html>"""
+
+
+def sign_in_by_hand(page):
+    """Do what a person does on the sign-in pages below. Return False on any other page."""
+    page.wait_for_timeout(20)
+    if not page.locator("button:text('Sign in')").count():
+        return False
+    if page.locator("input[type=password]").count():
+        page.fill("input[type=password]", "Sesame 1")
+    page.click("button")
+    return True
 
 
 def have_browser():
@@ -81,8 +94,10 @@ class Members(Fixture):
         """The same lessons behind a sign-in form on the same origin, reached in the way `form` names."""
         signed_in = "token=" in self.headers.get("Cookie", "")
         self.server.hits.append((path, "signed in" if signed_in else ""))
-        form = """<title>Welcome</title><form><input type="password"></form><button onclick="document.cookie =
-            'token=form-secret; path=/'; location = '/'">Sign in</button>"""
+        form = """<title>Welcome</title><form onsubmit="if (password.value === 'Sesame 1') {
+            document.cookie = 'token=form-secret; path=/'; location = '/'; } return false">
+            <input name="password" type="password" style="position: absolute; left: 0; top: 0; width: 200px; height: 60px">
+            <button style="margin-top: 100px">Sign in</button></form>"""
         elsewhere = f"http://localhost:{self.server.server_port}/access"
         if path == "/access":
             home = f"http://127.0.0.1:{self.server.server_port}/signin"
@@ -161,32 +176,33 @@ class BrowserToolsTest(unittest.TestCase):
         self.assertEqual({token for _, token in self.server.hits}, {""})
 
     def login(self, person):
-        launch = BrowserType.launch
         flags = ["--browser-executable", EXECUTABLE] if EXECUTABLE else []
-        with (patch.object(engines, "idle", person),
-              patch.object(BrowserType, "launch", lambda self, **options: launch(self, **{**options, "headless": True}))):
+        with patch.object(engines, "idle", person), self.headless_only():
             return self.run_cli("login", self.base, "--session", self.session, *flags)
 
-    def one_command(self, name, person, *arguments, command=()):
-        """Run the command a new user types, with `person` working in the sign-in window."""
+    def headless_only(self):
         launch = BrowserType.launch
+
+        def checked(browser, **options):
+            self.assertTrue(options["headless"], "opened a window")
+            return launch(browser, **options)
+
+        return patch.object(BrowserType, "launch", checked)
+
+    def one_command(self, name, person, *arguments, command=()):
+        """Run the command a new user types, with `person` working in the live view."""
         flags = ["--browser-executable", EXECUTABLE] if EXECUTABLE else []
         with (patch.object(engines, "idle", person), patch.object(crawl, "person_present", lambda: True),
-              patch.object(BrowserType, "launch", lambda self, **options: launch(self, **{**options, "headless": True}))):
+              self.headless_only()):
             return self.run_cli(*command, self.base, "--out", self.root / name, "--timeout", 5,
                                 *(() if command else ("--delay", 0, *flags)), *arguments)
 
     def test_one_command_signs_in_and_remembers_the_site(self):
-        def person(page):
-            page.wait_for_timeout(20)
-            if page.locator("button:text('Sign in')").count():
-                page.click("button")
-
         for form in ("redirect", "script", "in place", "elsewhere", "script elsewhere"):
             with self.subTest(form=form):
                 self.server.form = form
                 engines.session_file(self.base).unlink(missing_ok=True)
-                code, output = self.one_command(form, person)
+                code, output = self.one_command(form, sign_in_by_hand)
                 self.assertEqual(code, 0, output)
                 self.assertIn("This site needs you to sign in", output)
                 pages = self.pages(self.root / form)
@@ -204,10 +220,7 @@ class BrowserToolsTest(unittest.TestCase):
         arrived = []
 
         def person(page):
-            page.wait_for_timeout(20)
-            if page.locator("button:text('Sign in')").count():
-                page.click("button")
-            elif page.evaluate("Array.isArray(window.siteExportClicks)"):
+            if not sign_in_by_hand(page) and page.evaluate("Array.isArray(window.siteExportClicks)"):
                 if urlsplit(page.url).path == "/next":
                     if page in arrived:
                         page.close()
@@ -225,12 +238,48 @@ class BrowserToolsTest(unittest.TestCase):
                 self.assertEqual([urlsplit(page["url"]).path for page in pages], ["/", "/next"],
                                  "a link that redirects is saved once, at its final address")
 
-    def test_scripts_never_get_a_sign_in_window(self):
+    def test_live_view_passes_clicks_and_typing_to_the_site(self):
+        self.server.form = "redirect"
+        self.session.unlink()
+        command = [sys.executable, "-m", "site_export", "login", self.base, "--session", str(self.session)]
+        command += ["--browser-executable", EXECUTABLE] if EXECUTABLE else []
+        with (subprocess.Popen(command, cwd=Path(__file__).parents[1], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True) as process, sync_playwright() as playwright):
+            self.addCleanup(process.kill)
+            stop = threading.Timer(60, process.kill)  # a failure below must not leave both sides waiting
+            stop.start()
+            self.addCleanup(stop.cancel)
+            link = next(line.strip() for line in process.stdout if line.strip().startswith("http://127.0.0.1"))
+            with self.assertRaises(HTTPError):
+                urlopen(link[:-1], timeout=5)
+            browser = playwright.chromium.launch(executable_path=engines.find_browser(EXECUTABLE))
+            page = browser.new_page()
+            page.goto(link)
+            page.locator("#view[data-ready]").wait_for()
+            page.locator("#view").click(position={"x": 100, "y": 30})
+            page.keyboard.type("Sesame 1")
+            page.keyboard.press("Enter")
+            page.get_by_text("Finished. You can close this tab").wait_for(timeout=20000)
+            self.assertNotIn("Sesame", process.stdout.read())
+            self.assertEqual(process.wait(timeout=20), 0)
+            browser.close()
+        self.assertEqual(json.loads(self.session.read_text())["cookies"][0]["value"], "form-secret")
+        self.assertNotIn("Sesame", self.session.read_text())
+
+    def test_replay_runs_headless(self):
+        bundle = self.capture()
+        flags = ["--browser-executable", EXECUTABLE] if EXECUTABLE else []
+        with patch.object(replay, "idle", lambda page: page.close()), self.headless_only():
+            code, output = self.run_cli("replay", bundle, *flags)
+        self.assertEqual(code, 0, output)
+        self.assertIn("Open this link in your browser to view the page", output)
+
+    def test_scripts_are_never_asked_to_sign_in(self):
         probe = "from site_export.crawl import person_present; print(person_present())"
         result = subprocess.run([sys.executable, "-c", probe], stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(result.stdout.strip(), "False", result.stderr)
 
-    def test_closing_the_sign_in_window_keeps_the_capture_resumable(self):
+    def test_abandoned_sign_in_keeps_the_capture_resumable(self):
         self.server.form = "redirect"
         code, output = self.one_command("closed", lambda page: page.close())
         self.assertEqual(code, 1)

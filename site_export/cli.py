@@ -153,6 +153,9 @@ def parse_args(argv):
                              help="Chromium path, or 'cloakbrowser'. Defaults to SITE_EXPORT_BROWSER")
     for command in (download, recorder, importer, viewer, check):
         command.add_argument("--timeout", type=positive_int, default=35, help="request or action timeout in seconds")
+    for command in (download, recorder, sign_in, viewer):
+        command.add_argument("--window", action="store_true",
+                             help="when a person is needed, open a browser window instead of printing a link")
     return parser.parse_args(argv)
 
 
@@ -168,7 +171,8 @@ def main(argv=None):
             return resume(args)
         if args.command == "login":
             url = crawl_url(args.url)
-            login(url, (args.session or session_file(url)).expanduser().resolve(), args.browser_executable)
+            login(url, (args.session or session_file(url)).expanduser().resolve(), args.browser_executable,
+                  window=args.window)
             return 0
         if args.command == "import":
             return import_wacz(args)
@@ -179,7 +183,7 @@ def main(argv=None):
         if args.command == "check-links":
             return check_links(args.folder.resolve(strict=True), args.site)
         if args.command == "replay":
-            replay(args.bundle.resolve(), args.url, args.browser_executable, args.timeout, args.state)
+            replay(args.bundle.resolve(), args.url, args.browser_executable, args.timeout, args.state, args.window)
             return 0
         if args.command == "context":
             output = args.out.resolve() if args.out else None
@@ -197,3 +201,6 @@ def main(argv=None):
     except (BrowserError, BadZipFile, ImportError, KeyError, OSError, ValueError, sqlite3.Error) as error:
         print(f"Site Export: {error}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("Stopped.", file=sys.stderr)
+        return 130
