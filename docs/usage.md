@@ -30,11 +30,9 @@ Site Export honors robots rules and retry deadlines. The browser uses a fresh se
 
 ## Capture a site that needs an account
 
-Use an account you hold, on a site whose terms let you keep a copy. Start the capture as usual. When the start page asks for a sign-in, Site Export first tries the sign-ins you already saved. If none works, press Enter for a link or type `t` to sign in from the terminal. The capture continues when the site loads. `record` and `resume` work the same way.
+Use an account you hold, on a site whose terms let you keep a copy. Start the capture as usual. When the start page asks for a sign-in, Site Export first tries the sign-ins you already saved. If none works, it prints a link. Open it and sign in there. When the site loads, the terminal asks whether to save the sign-in, and the capture continues either way. If you choose not to save it, Site Export uses it for this run only and never writes it to disk. `record` and `resume` work the same way.
 
 The link shows the page that the background browser is on. If the site emails you a sign-in link, paste it into the box at the top. The link works only on your computer and stops working when you finish. Password managers cannot fill in the page, but you can paste into it.
-
-The terminal shows the text of each sign-in page and asks for its fields. Leave a field empty to see the page's buttons, or type `link` there to finish in your browser. Google sign-in, CAPTCHAs, and unusual forms need the link.
 
 Site Export asks only when you run the command in a terminal. In a script, or for a site that shows public pages until you sign in, run `login` first and choose **Done** after the site loads:
 
@@ -43,7 +41,7 @@ site-export login "https://lessons.example.org/"
 site-export "https://lessons.example.org/"
 ```
 
-Every sign-in goes into one profile, `~/.site-export/profile.json`. Later captures use it automatically, and so do other sites that share the same account page. Scripts can use it without a terminal. You sign in again only when a site ends the session. The file can open your accounts, so keep it private. Delete it to forget every sign-in.
+Saved sign-ins go into one profile, `~/.site-export/profile.json`. Later captures use it automatically, and so do other sites that share the same account page. Scripts can use it without a terminal. Without a terminal, `login` saves the sign-in without asking. You sign in again only when a site ends the session. The file can open your accounts, so keep it private. Delete it to forget every sign-in.
 
 The profile is a saved list of cookies and site storage, not a Chromium profile folder. Chromium deletes session-only cookies from a profile folder when it closes, and many sign-ins depend on them.
 

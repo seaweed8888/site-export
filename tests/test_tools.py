@@ -21,7 +21,7 @@ from zipfile import ZipFile
 from playwright.sync_api import BrowserType, sync_playwright
 from playwright.sync_api import Error as BrowserError
 
-from site_export import cli, crawl, engines, replay, terminal_sign_in
+from site_export import cli, crawl, engines, replay
 from site_export.engines import page_html
 from site_export.tutorial_to_context import CONTENT_XPATH, export
 from tests.test_capture import PNG, Fixture
@@ -64,7 +64,7 @@ form.onsubmit = () => { form.hidden = true; document.querySelector('div').hidden
 boxes.forEach((box, index) => box.oninput = () => {
   boxes[index + 1]?.focus();
   if (boxes.map(item => item.value).join('') !== '123456') return;
-  document.cookie = 'token=code-secret; path=/';
+  document.cookie = `token=${['code', 'secret'].join('-')}; path=/`;  // so that only a leak can contain it
   location = '/';
 });</script>"""
 
@@ -232,12 +232,12 @@ class BrowserToolsTest(unittest.TestCase):
 
         return patch.object(BrowserType, "launch", checked)
 
-    def one_command(self, name, person, *arguments, command=(), answer=lambda prompt, secret=False: "", present=True):
+    def one_command(self, name, person, *arguments, command=(), answer=lambda question: "", present=True):
         """Run the command a new user types, with `person` in the live view and `answer` at the terminal."""
         flags = ["--browser-executable", EXECUTABLE] if EXECUTABLE else []
         with (patch.object(engines, "idle", person), patch.object(crawl, "person_present", lambda: present),
-              patch.object(engines, "person_present", lambda: present), patch.object(engines, "ask_line", answer),
-              patch.object(terminal_sign_in, "ask_line", answer), self.headless_only()):
+              patch.object(engines, "person_present", lambda: present), patch("builtins.input", answer),
+              self.headless_only()):
             return self.run_cli(*command, self.base, "--out", self.root / name, "--timeout", 5,
                                 *(() if command else ("--delay", 0, *flags)), *arguments)
 
@@ -270,42 +270,39 @@ class BrowserToolsTest(unittest.TestCase):
             other.account_port = self.server.server_port
             self.base = f"http://127.0.0.1:{other.server_port}"
             code, output = self.one_command(name, lambda page: page.wait_for_timeout(20), present=present,
-                                            answer=lambda prompt, secret=False: self.fail("asked to sign in again"))
+                                            answer=lambda question: self.fail("asked about a saved sign-in"))
             self.assertEqual(code, 0, output)
             self.assertEqual(len(self.pages(self.root / name)), 2)
         names = {cookie["name"] for cookie in json.loads(engines.profile_file().read_text())["cookies"]}
         self.assertEqual(len([name for name in names if name.startswith("token")]), 3, "a later site replaced an earlier one")
 
-    def test_sign_in_from_the_terminal(self):
+    def test_declined_sign_in_is_used_once_and_never_saved(self):
         self.server.form = "code"
-        prompts = []
-        answers = iter(["t", "", "", "me@example.org", "123456"])
+        questions = []
 
-        def answer(prompt, secret=False):
-            prompts.append(prompt)
-            return next(answers)
+        def person(page):
+            page.wait_for_timeout(20)
+            if page.locator("input[type=email]:visible").count():
+                page.fill("input[type=email]", "me@example.org")
+                page.click("button")
+            elif page.locator("[maxlength]:visible").count():
+                page.locator("[maxlength]").first.click()
+                page.keyboard.type("123456")
 
-        code, output = self.one_command("terminal", lambda page: page.wait_for_timeout(20), answer=answer)
+        def answer(question):
+            questions.append(question)
+            return "n"
+
+        code, output = self.one_command("declined", person, answer=answer)
         self.assertEqual(code, 0, output)
-        self.assertEqual(prompts[1:], ["Email: ", prompts[2], "Email: ", "Code: "])
-        self.assertIn("--- 127.0.0.1 ---", output)
-        self.assertIn("1. Continue", output)
-        self.assertIn("/next", [urlsplit(page["url"]).path for page in self.pages(self.root / "terminal")])
-
-    def test_terminal_sign_in_can_switch_to_the_link(self):
-        self.server.form = "redirect"
-        prompts = []
-        answers = iter(["t", "", "link"])
-
-        def answer(prompt, secret=False):
-            prompts.append((prompt, secret))
-            return next(answers)
-
-        code, output = self.one_command(
-            "switch", lambda page: sign_in_by_hand(page) if len(prompts) == 3 else page.wait_for_timeout(20), answer=answer)
-        self.assertEqual(code, 0, output)
-        self.assertEqual(prompts[1], ("password: ", True))
+        self.assertEqual(len(questions), 1)
+        self.assertIn("Save this sign-in for 127.0.0.1", questions[0])
         self.assertIn("Open this link in your browser to sign in", output)
+        self.assertIn("/next", [urlsplit(page["url"]).path for page in self.pages(self.root / "declined")])
+        self.assertFalse(engines.profile_file().exists())
+        self.assertIn(("/next", "signed in"), self.server.hits)
+        for path in (self.root / "declined").rglob("*"):
+            self.assertNotIn(b"code-secret", path.read_bytes() if path.is_file() else b"")
 
     def test_runs_side_by_side_keep_each_others_sign_ins(self):
         def cookie(name, value, expires=-1):

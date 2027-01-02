@@ -20,7 +20,6 @@ from playwright.sync_api import Page, expect, sync_playwright
 from .live_view import LiveView
 from .network import SIGN_IN, Network
 from .policy import REDIRECT_CODES, crawl_url, mime_type, normalize_url, origin, path_matches
-from .terminal_sign_in import TerminalSignIn, ask_line
 
 DOCUMENT_MIMES = {
     "application/xhtml+xml": ".html", "text/html": ".html", "application/pdf": ".pdf",
@@ -406,9 +405,15 @@ def profile_file():
     return SESSIONS / "profile.json"
 
 
-def load_session(path, sites=None):
-    """Read saved sign-ins, limited to what the given sites would receive."""
-    state = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"cookies": [], "origins": []}
+def load_session(source, sites=None):
+    """Read sign-ins from a file, or from memory if the person chose not to save them.
+
+    With `sites`, return only what those sites would receive.
+    """
+    if isinstance(source, dict):
+        state = source
+    else:
+        state = json.loads(source.read_text(encoding="utf-8")) if source.is_file() else {"cookies": [], "origins": []}
     if sites is None:
         return state
     hosts = {urlsplit(site).hostname for site in sites}
@@ -448,6 +453,14 @@ def person_present():
     return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
 
 
+def wants_to_save(url):
+    try:
+        answer = input(f"Save this sign-in for {urlsplit(url).hostname}, so you don't have to sign in next time? [Y/n] ")
+    except EOFError:
+        answer = ""
+    return not answer.strip().lower().startswith("n")
+
+
 def signed_in(context, url):
     """Ask for the start page with the browser's cookies and see whether the site still wants a sign-in."""
     response = context.request.get(url)
@@ -455,7 +468,7 @@ def signed_in(context, url):
 
 
 def login(url, session: Path, executable=None, *, close_when_done=False, window=False, ask=True):
-    """Sign in to a site and save the session.
+    """Sign in to a site. Return the session file, or the session itself if the person chose not to save it.
 
     A sign-in saved for another site may be enough, so try that before asking a person.
     """
@@ -477,20 +490,12 @@ def login(url, session: Path, executable=None, *, close_when_done=False, window=
         context.new_page().goto(url, wait_until="commit")
         close_when_done = close_when_done or not signed_in(context, url)
 
-        def live_view():
-            return stack.enter_context(LiveView(
-                context, "sign in", "Sign in below. " + ("This finishes by itself when you are in." if close_when_done
-                                                         else "Then choose Done."), open_links=True))
-
         # Poll instead of calling storage_state(), which opens a helper tab for each origin.
         while browser.is_connected() and context.pages:
             try:
                 idle(context.pages[0])
-                # Once the site opens, the check below decides before the terminal asks anything else.
-                checking = close_when_done and landed and quiet <= 30 and isinstance(view, TerminalSignIn)
-                if view and not checking:
-                    if view.step() is False:
-                        view = live_view()
+                if view:
+                    view.step()
                     if not challenged and CHALLENGE_TITLE.match(context.pages[-1].title()):
                         challenged = True
                         print("The site is checking for bots. If the page stays like this, run the command again "
@@ -518,23 +523,27 @@ def login(url, session: Path, executable=None, *, close_when_done=False, window=
                     print("Sign in in the browser window. "
                           + ("It closes by itself when you are in." if close_when_done else f"Close it after {url} loads."),
                           flush=True)
-                elif person_present() and ask_line(
-                    f"{urlsplit(url).hostname} needs you to sign in. Press Enter to get a link for your browser, "
-                    "or type t to sign in here in the terminal: "
-                ).lower().startswith("t"):
-                    view = TerminalSignIn(context)
                 else:
-                    view = live_view()
+                    view = stack.enter_context(LiveView(
+                        context, "sign in", "Sign in below. " + (
+                            "This finishes by itself when you are in." if close_when_done else "Then choose Done."),
+                        open_links=True))
             except (BrowserError, IndexError):
                 continue  # a page is between documents, or the last one just closed
         browser.close()
     if not landed:
         raise ValueError(f"the sign-in ended before it reached {origin(url)}. Nothing was saved. "
                          "Run login again and wait for the site itself to load.")
-    save_session(session, before, {"cookies": cookies, "origins": [
-        {"origin": site, "localStorage": items} for site, items in storage.items()]})
+    after = {"cookies": cookies, "origins": [
+        {"origin": site, "localStorage": items} for site, items in storage.items()]}
+    if asked and person_present() and not wants_to_save(url):
+        print("Not saved.", flush=True)
+        after["origins"] += [item for item in saved["origins"] if item["origin"] not in storage]
+        return after
+    save_session(session, before, after)
     print(f"Signed in to {urlsplit(url).hostname}. The sign-in is saved in {session}. "
           "Keep this file private: it can open your accounts.", flush=True)
+    return session
 
 
 def assert_number(locator, expected, timeout_ms):
@@ -585,7 +594,7 @@ class BrowserEngine:
         self.prefix = prefix
         self.executable = executable
         self.scroll_steps = scroll_steps
-        self.session = Path(session) if session else None
+        self.session = Path(session) if isinstance(session, str) else session
         self.recording = recording
         self.window = window  # show a recording in a normal window instead of a live view
         self.view = None
@@ -615,7 +624,7 @@ class BrowserEngine:
         if self.view:
             self.view.close()
         try:
-            if self.network.session and not self.network.sign_in_needed:
+            if self.network.session and not self.network.sign_in_needed and not isinstance(self.session, dict):
                 save_session(self.session, self.saved, self.context.storage_state())
         except BrowserError:
             pass  # the browser is already gone, so the previous session file stands

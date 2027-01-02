@@ -224,13 +224,13 @@ def capture_with_sign_in(args, root, archive, actions):
         print("This site needs an account. Trying your saved sign-ins first." if session.is_file()
               else "This site needs an account.", flush=True)
         try:
-            login(seed, session, args.browser_executable, close_when_done=True,
-                  window=getattr(args, "window", False), ask=person)
+            args.session = login(seed, session, args.browser_executable, close_when_done=True,
+                                 window=getattr(args, "window", False), ask=person)
         except (BrowserError, ValueError) as error:
             print(f"Site Export: {error}", file=sys.stderr)
             break
-        args.session = str(session)
-        archive.set("options", {**archive.get("options"), "session": args.session})
+        if not isinstance(args.session, dict):
+            archive.set("options", {**archive.get("options"), "session": str(session)})
     option = "" if session == profile_file() else f' --session "{session}"'
     reason = ("The site no longer accepts the saved session" if getattr(args, "session", None)
               else "The site needs an account")
